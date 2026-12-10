@@ -29,14 +29,26 @@ drop is reported before the drop. Every wait has a time limit.
 Rows whose browser couldn't be opened are left to launcher.py (the old path).
 A profile found logged out keeps its window open on Lazada's login page: log in
 there and its tasks become ready again within 30 s.
+
+TIMED TASKS (flash sales): a tasks.csv row with a start_time (Singapore time,
+e.g. 2026-12-12 00:00:00) is never fired by the radar. Its buyer is opened
+TIMED_WARM_MINUTES before, and Buy Now fires at start_time on LAZADA's clock
+(clock.py), then retries fast for the first seconds. It fires once.
+max_price (optional, any row): the most you'll pay in total, delivery
+included. A checkout showing more (e.g. the flash price isn't live yet) is not
+ordered: the buyer tries again. Rows with a start_time or max_price are only
+bought by warm buyers; launcher.py skips them.
 """
 import asyncio
 import csv
+import datetime
 import json
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import clock
 import fast_buyer as fb
 import ledger
 import notify
@@ -59,6 +71,18 @@ LOGIN_RECHECK_MINUTES = 10     # logged-in profiles
 LOGGED_OUT_RECHECK_SECONDS = 30
 PRACTICE_CHECKOUT = True       # Buy Now once while warming (never Place Order)
 LOGIN_PAGE_URL = "https://member.lazada.sg/user/login"
+
+# Timed tasks
+TIMED_WARM_MINUTES = 3         # open the buyer this long before start_time
+TIMED_KEEP_SECONDS = 180       # keep it open this long after start_time
+TIMED_FIRE_OFFSET_SECONDS = 0.0  # fire Buy Now this long after start (negative = early)
+TIMED_LATE_OK_SECONDS = 60     # started late (e.g. monitor began after start_time)? still fire within this
+TIMED_WINDOW_SECONDS = 30      # keep trying this long after firing...
+TIMED_MAX_ATTEMPTS = 12        # ...at most this many checkouts
+TIMED_FAST_ATTEMPTS = 6        # the first few retries come quickly:
+TIMED_FAST_DELAY_SECONDS = 0.3 # the sale may open a moment after start_time
+SGT = datetime.timezone(datetime.timedelta(hours=8))
+_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M")
 
 # Buy Now exactly as the product page's button does it: a form POST.
 _SUBMIT_BUY_NOW_JS = """(bp) => {
@@ -117,6 +141,11 @@ class Row:
     placed_at: float = 0.0
     next_fire_at: float = 0.0  # monotonic time before which a signal is ignored
     captcha_alerted: bool = False
+    start_at: object = None    # timed task: epoch seconds, Lazada time (None = restock task)
+    max_price: object = None   # most to pay in total (None = no limit)
+    problem: str = ""          # a tasks.csv value that couldn't be read: row isn't used
+    fire_task: object = None   # timed task: asyncio.Task waiting for start_at
+    last_reason: str = ""      # why the last attempt didn't order (for the summary alert)
 
     @property
     def key(self):
@@ -124,7 +153,59 @@ class Row:
 
     @property
     def settings(self):
-        return (self.task_id, self.profile, self.url, self.qty, self.limit)
+        return (self.task_id, self.profile, self.url, self.qty, self.limit, self.start_at, self.max_price)
+
+    @property
+    def timed(self):
+        return self.start_at is not None
+
+    @property
+    def start_text(self):
+        if not self.timed:
+            return ""
+        return datetime.datetime.fromtimestamp(self.start_at, SGT).strftime("%d %b %H:%M:%S SGT")
+
+
+def parse_start_time(text: str):
+    """'2026-12-12 00:00:00' (Singapore time) -> epoch seconds. None if empty;
+    raises ValueError if it can't be read."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    for fmt in _TIME_FORMATS:
+        try:
+            return datetime.datetime.strptime(text, fmt).replace(tzinfo=SGT).timestamp()
+        except ValueError:
+            continue
+    raise ValueError(f"start_time {text!r} isn't like 2026-12-12 00:00:00")
+
+
+def parse_price(text):
+    """'$12.50' / 'S$1,234.00' / '12.5' -> 12.5. None if empty; ValueError if unreadable."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    m = re.search(r"\d[\d,]*(?:\.\d+)?", text)
+    if not m:
+        raise ValueError(f"price {text!r} isn't a number")
+    return float(m.group(0).replace(",", ""))
+
+
+def checkout_total(module: dict):
+    """The total Lazada shows on a checkout page (delivery included), or None."""
+    for c in (module.get("data") or {}).values():
+        if isinstance(c, dict) and c.get("tag") == "orderTotal":
+            try:
+                return parse_price(((c.get("fields") or {}).get("payment") or {}).get("pay"))
+            except ValueError:
+                return None
+    return None
+
+
+def checkout_titles(module: dict) -> str:
+    return ", ".join(str((c.get("fields") or {}).get("title") or "")[:80]
+                     for c in (module.get("data") or {}).values()
+                     if isinstance(c, dict) and c.get("tag") == "item")
 
 
 @dataclass(eq=False)
@@ -148,11 +229,17 @@ def read_task_rows() -> list:
                     continue
                 q = (r.get("quantity") or "").strip()
                 lim = (r.get("limit") or "").strip()
-                rows.append(Row(task_id=(r.get("task_id") or "Task ?").strip(),
-                                profile=(r.get("profile_name") or "chrome_profile").strip(),
-                                url=url,
-                                qty=int(q) if q.isdigit() else 1,
-                                limit=int(lim) if lim.isdigit() else 1))
+                row = Row(task_id=(r.get("task_id") or "Task ?").strip(),
+                          profile=(r.get("profile_name") or "chrome_profile").strip(),
+                          url=url,
+                          qty=int(q) if q.isdigit() else 1,
+                          limit=int(lim) if lim.isdigit() else 1)
+                try:
+                    row.start_at = parse_start_time(r.get("start_time"))
+                    row.max_price = parse_price(r.get("max_price"))
+                except ValueError as e:
+                    row.problem = str(e)   # not used: a typo must not turn into a different task
+                rows.append(row)
     except FileNotFoundError:
         pass
     return rows
@@ -204,6 +291,8 @@ class WarmPool:
         self._keepalive = None
         self._warm_lock = asyncio.Lock()
         self._warm_task = None
+        self.offset = 0.0           # your PC's clock minus Lazada's (clock.py)
+        self.offset_known = False
 
     # ---------------------------------------------------------------- asked by monitor.py
     def warm_profiles(self) -> set:
@@ -211,11 +300,12 @@ class WarmPool:
         return {name for name, pr in self.profiles.items() if pr.ctx is not None or pr.opening}
 
     def trigger(self, url: str) -> int:
-        """Restock signal: start buying on every ready row for `url`. Returns how many started."""
+        """Restock signal: start buying on every ready restock row for `url`
+        (timed rows fire at their own time, never on a signal). Returns how many started."""
         started = 0
         now = time.monotonic()
         for r in list(self.rows.values()):
-            if r.url == url and r.state == "ready" and now >= r.next_fire_at:
+            if r.url == url and not r.timed and r.state == "ready" and now >= r.next_fire_at:
                 r.state = "buying"
                 r.task = asyncio.create_task(self._buy(r))
                 started += 1
@@ -285,10 +375,17 @@ class WarmPool:
         for key, new in wanted.items():
             old = self.rows.get(key)
             if old is not None and old.state not in ("removed", "failed"):
-                old.qty, old.limit = new.qty, new.limit
+                old.qty, old.limit, old.max_price = new.qty, new.limit, new.max_price
+                if old.start_at != new.start_at:          # start time edited: re-arm
+                    old.start_at = new.start_at
+                    self._cancel_fire(old)
+                    if old.state == "done" and old.timed:
+                        old.state = "ready"
             else:
                 self.rows[key] = new
                 fresh.append(new)
+        if any(r.timed for r in wanted.values()):
+            await self.refresh_clock()
         if fresh:
             by_profile = {}
             for r in fresh:
@@ -296,8 +393,77 @@ class WarmPool:
             fb.log_task("Warm", f"Warming {len(fresh)} task(s) on {len(by_profile)} profile(s)...")
             await asyncio.gather(*(self._warm_profile(name, rs) for name, rs in by_profile.items()))
             fb.log_task("Warm", f"Warm buyers: {self.summary()}", "success")
+        await self._close_unused_profiles()
+        for r in self.rows.values():
+            if r.timed and r.state not in ("removed", "done") and r.fire_task is None:
+                r.fire_task = asyncio.create_task(self._fire_at(r))
         if self._keepalive is None or self._keepalive.done():
             self._keepalive = asyncio.create_task(self._keepalive_loop())
+
+    async def _close_unused_profiles(self) -> None:
+        """A profile with no task left (e.g. a timed task's moment has passed) closes."""
+        for name, pr in list(self.profiles.items()):
+            if pr.ctx is None or pr.opening:
+                continue
+            mine = [r for r in self.rows.values() if r.profile == name and r.state != "removed"]
+            if mine:
+                continue
+            fb.log_task(name, "No tasks left on this profile. Closing its browser.")
+            try:
+                await pr.ctx.close()
+            except Exception:
+                pass
+            del self.profiles[name]
+
+    # ---------------------------------------------------------------- timed tasks
+    async def refresh_clock(self) -> None:
+        """Measures your PC's clock against Lazada's (clock.py)."""
+        res = await clock.measure_offset()
+        if res is None:
+            if not self.offset_known:
+                fb.log_task("Clock", "Couldn't read Lazada's clock; using this PC's clock as it is.", "warn")
+            return
+        self.offset, rtt = res
+        self.offset_known = True
+        fb.log_task("Clock", f"This PC's clock is {abs(self.offset):.3f}s "
+                             f"{'ahead of' if self.offset >= 0 else 'behind'} Lazada's (measured in {rtt*1000:.0f} ms).")
+
+    def _cancel_fire(self, r: Row) -> None:
+        if r.fire_task is not None and not r.fire_task.done():
+            r.fire_task.cancel()
+        r.fire_task = None
+
+    async def _fire_at(self, r: Row) -> None:
+        """Waits for the row's start time on Lazada's clock, then buys."""
+        try:
+            fire_server = r.start_at + TIMED_FIRE_OFFSET_SECONDS
+            late = (time.time() - self.offset) - fire_server
+            if late > TIMED_LATE_OK_SECONDS:
+                r.state = "done"
+                await self.alert(f"⚠️ Timed task {r.task_id}: its start ({r.start_text}) passed {late:.0f}s ago "
+                                 "before its buyer was ready, so it wasn't fired.")
+                return
+            refreshed = False
+            while True:
+                left = fire_server - (time.time() - self.offset)
+                if left <= 0:
+                    break
+                if not refreshed and left < 60:           # re-measure the clock just before
+                    refreshed = True
+                    await self.refresh_clock()
+                    continue
+                await asyncio.sleep(min(left, 30) if left > 1 else left)
+            if r.state != "ready":
+                await self.alert(f"⚠️ Timed task {r.task_id} couldn't fire at {r.start_text}: its buyer is "
+                                 f"{r.state} (not ready). Check its window.")
+                if r.state not in ("buying", "removed"):
+                    r.state = "done"
+                return
+            fb.log_task(r.task_id, f"Start time {r.start_text} reached on Lazada's clock: buying now.", "success")
+            r.state = "buying"
+            r.task = asyncio.create_task(self._buy(r))
+        except asyncio.CancelledError:
+            raise
 
     async def _warm_profile(self, name: str, rows: list) -> None:
         pr = self.profiles.get(name)
@@ -422,6 +588,7 @@ class WarmPool:
         fb.log_task(r.task_id, f"Ready on {r.profile}, parked on the product page.", "success")
 
     async def _close_page(self, r: Row) -> None:
+        self._cancel_fire(r)
         if r.page is not None:
             try:
                 await r.page.close()
@@ -521,14 +688,19 @@ class WarmPool:
         return {"kind": "unknown", "reason": f"checkout page didn't load within {CHECKOUT_TIMEOUT_SECONDS}s"}
 
     async def _buy(self, r: Row) -> None:
-        """Runs on a restock signal. Never leaves the row in 'buying'."""
+        """Runs on a restock signal, or at a timed task's start time.
+        Never leaves the row in 'buying'. A timed task fires only once."""
+        timed = r.timed
         t_signal = time.perf_counter()
-        deadline = time.monotonic() + BUY_WINDOW_SECONDS
+        deadline = time.monotonic() + (TIMED_WINDOW_SECONDS if timed else BUY_WINDOW_SECONDS)
+        max_attempts = TIMED_MAX_ATTEMPTS if timed else MAX_ATTEMPTS
         saved_kinds = set()
         attempts = 0
-        fb.log_task(r.task_id, "Restock signal: buying...", "success")
+        r.last_reason = ""
+        if not timed:
+            fb.log_task(r.task_id, "Restock signal: buying...", "success")
         try:
-            while attempts < MAX_ATTEMPTS and time.monotonic() < deadline:
+            while attempts < max_attempts and time.monotonic() < deadline:
                 attempts += 1
                 try:
                     if ledger.bought_qty(r.profile, r.url) + r.qty > r.limit:
@@ -563,7 +735,18 @@ class WarmPool:
                     return
                 if outcome == "stuck":    # CAPTCHA not solved in time
                     break
-                await asyncio.sleep(RETRY_DELAY_FAST_SECONDS if outcome == "retry_fast" else RETRY_DELAY_SECONDS)
+                if timed and attempts < TIMED_FAST_ATTEMPTS:
+                    delay = TIMED_FAST_DELAY_SECONDS   # the sale may open a moment late
+                elif outcome == "retry_fast":
+                    delay = RETRY_DELAY_FAST_SECONDS
+                else:
+                    delay = RETRY_DELAY_SECONDS
+                await asyncio.sleep(delay)
+            if timed:
+                r.state = "done"
+                await self.alert(f"⏱️ Timed task {r.task_id}: no order after {attempts} attempt(s) "
+                                 f"in {_ms(t_signal)}. Last: {r.last_reason or 'unknown'}.")
+                return
             fb.log_task(r.task_id, f"No order after {attempts} attempt(s) in {_ms(t_signal)}. "
                                    "Back on the product page, ready for the next signal.", "warn")
             try:
@@ -575,7 +758,7 @@ class WarmPool:
         finally:
             if r.state == "buying":   # an unexpected error escaped
                 r.next_fire_at = time.monotonic() + REFIRE_GAP_SECONDS
-                r.state = "ready"
+                r.state = "done" if timed else "ready"
 
     async def _attempt(self, r: Row, n: int, saved_kinds: set, t_signal: float, deadline: float) -> str:
         """One Buy Now + Place Order. Returns placed / unclear / dry_run /
@@ -593,14 +776,31 @@ class WarmPool:
                     pass
             fb.log_task(r.task_id, f"Attempt {n}: checkout not ready ({kind}): {res['reason'][:140]}.{saved}",
                         "error" if kind == "logged_out" else "warn")
+            r.last_reason = f"checkout not ready ({kind}): {res['reason'][:100]}"
             if kind == "challenge":
                 left = deadline - time.monotonic()
                 if left <= 1 or not await self._get_past_captcha(r, left, "during a restock"):
                     return "stuck"
             return "logged_out" if kind == "logged_out" else "retry"
 
+        total = checkout_total(res["module"])
+        title = checkout_titles(res["module"])
+        total_text = f"${total:.2f}" if total is not None else "unknown"
         fb.log_task(r.task_id, f"Attempt {n}: checkout ready in {_ms(t0)} "
-                               f"({_ms(t_signal)} since the signal).", "success")
+                               f"({_ms(t_signal)} since the {'start' if r.timed else 'signal'}), "
+                               f"total {total_text}.", "success")
+
+        # Never pay more than the task allows (e.g. a flash price not live yet).
+        if r.max_price is not None:
+            if total is None:
+                r.last_reason = "couldn't read the checkout total, so the max price can't be checked"
+                fb.log_task(r.task_id, f"Not ordering: {r.last_reason}.", "warn")
+                return "retry"
+            if total > r.max_price + 1e-9:
+                r.last_reason = f"total {total_text} is above your max ${r.max_price:.2f}"
+                fb.log_task(r.task_id, f"Not ordering: {r.last_reason} (the sale price may not be live yet).", "warn")
+                return "retry_fast"
+
         payload = json.dumps(rb.build_place_order_body(res["module"]), separators=(",", ":"))
 
         if fb.DRY_RUN:
@@ -651,7 +851,9 @@ class WarmPool:
                     })
                 except Exception as e:
                     fb.log_task(r.task_id, f"Could not write purchases.json ({e}). Add this order by hand!", "error")
-                await notify.order_placed(r.task_id, r.profile, r.url, r.qty, order_id, source="warm", link=link)
+                await notify.order_placed(r.task_id, r.profile, r.url, r.qty, order_id,
+                                          source="timed" if r.timed else "warm", link=link,
+                                          title=title, price=total_text)
                 r.placed_at = time.monotonic()
                 if link:
                     try:
@@ -664,6 +866,7 @@ class WarmPool:
             if result["kind"] in ("rejected", "challenge"):
                 fb.log_task(r.task_id, f"Lazada did not take the order ({result['reason'][:140]}). "
                                        f"Reply saved: {saved}. Retrying.", "warn")
+                r.last_reason = f"Place Order refused: {result['reason'][:100]}"
                 if result["kind"] == "challenge":
                     left = deadline - time.monotonic()
                     if left <= 1 or not await self._get_past_captcha(r, left, "at Place Order"):
@@ -711,6 +914,8 @@ class WarmPool:
         if self._warm_task is not None and not self._warm_task.done():
             self._warm_task.cancel()
             await asyncio.gather(self._warm_task, return_exceptions=True)
+        for r in self.rows.values():
+            self._cancel_fire(r)
         running = [r.task for r in self.rows.values() if r.task is not None and not r.task.done()]
         if running:
             fb.log_task("Warm", f"Waiting for {len(running)} buy(s) to finish before closing...")

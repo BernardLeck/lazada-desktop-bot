@@ -768,33 +768,69 @@ async def get_radar_ready(radar, url, fresh=False):
 # MAIN MONITOR LOOP
 # ==========================================
 async def monitor_stock():
-    task_rows = warm_buyer.read_task_rows()
-    urls = list(dict.fromkeys(r.url for r in task_rows))
-    if not urls: return
+    warned = set()
+
+    def split(rows):
+        """(restock rows, timed rows); rows with an unreadable value are left out."""
+        for r in rows:
+            if r.problem and r.key not in warned:
+                warned.add(r.key)
+                print(f"\n⚠️ {ts()} tasks.csv row {r.task_id}: {r.problem}. This row is NOT used until it's fixed.", flush=True)
+        good = [r for r in rows if not r.problem]
+        return [r for r in good if not r.timed], [r for r in good if r.timed]
+
+    all_rows = warm_buyer.read_task_rows()
+    restock_rows, timed_rows = split(all_rows)
+    urls = list(dict.fromkeys(r.url for r in restock_rows))   # the radar watches restock tasks only
+    if not restock_rows and not timed_rows:
+        print("tasks.csv has no usable tasks.")
+        return
 
     def label(url):
-        names = [r.task_id for r in task_rows if r.url == url]
+        names = [r.task_id for r in all_rows if r.url == url]
         return "/".join(names) if names else url.split("/products/")[-1][:30]
 
-    print(f"📡 Radar: {len(urls)} products, {len(RADAR_PROFILES)} radar browser(s). "
-          f"Windows (SGT): {windows_text()}. Outside them: "
-          + (f"every {OFF_WINDOW_POLL_SECONDS}s (launcher path)." if OFF_WINDOW_POLL_SECONDS else "not checked."))
+    def active_rows():
+        """Tasks that need a warm buyer right now: restock tasks inside a window,
+        timed tasks from TIMED_WARM_MINUTES before their start to TIMED_KEEP_SECONDS after."""
+        now = time.time()
+        act = list(restock_rows) if is_drop_time() else []
+        for r in timed_rows:
+            if r.start_at - warm_buyer.TIMED_WARM_MINUTES * 60 <= now <= r.start_at + warm_buyer.TIMED_KEEP_SECONDS:
+                act.append(r)
+        return act
 
-    # Outside the window nothing holds the buyer profiles open, so check their
-    # logins now. Inside it, warming the buyers up checks them anyway.
-    if not is_drop_time():
+    def print_tasks():
+        if urls:
+            print(f"📡 Radar: {len(urls)} products, {len(RADAR_PROFILES)} radar browser(s). "
+                  f"Windows (SGT): {windows_text()}. Outside them: "
+                  + (f"every {OFF_WINDOW_POLL_SECONDS}s (launcher path)." if OFF_WINDOW_POLL_SECONDS else "not checked."))
+        for r in timed_rows:
+            cap = f", max ${r.max_price:.2f}" if r.max_price is not None else ", NO max price"
+            print(f"⏱️ Timed task {r.task_id} on {r.profile}: {r.start_text}{cap}. "
+                  f"Its buyer opens {warm_buyer.TIMED_WARM_MINUTES} min before.")
+
+    print_tasks()
+    # With no buyer open yet, nothing holds the profiles, so check their logins now.
+    if not active_rows():
         await check_buyer_logins()
-    was_drop_time = False  # warm buyers start on the loop's first pass inside the window
 
     async with async_playwright() as p:
         radars = []
-        for name in RADAR_PROFILES:
-            try:
-                radars.append(await open_radar(p, name, urls[0]))
-            except Exception as e:
-                await alert(f"⚠️ Radar {name} couldn't start ({str(e).splitlines()[0][:120]}).")
-        if not radars:
-            await alert("⚠️ No radar browser could start. The radar is NOT watching.")
+
+        async def ensure_radars():
+            if not urls or radars:
+                return
+            for name in RADAR_PROFILES:
+                try:
+                    radars.append(await open_radar(p, name, urls[0]))
+                except Exception as e:
+                    await alert(f"⚠️ Radar {name} couldn't start ({str(e).splitlines()[0][:120]}).")
+            if not radars:
+                await alert("⚠️ No radar browser could start. The radar is NOT watching for restocks.")
+
+        await ensure_radars()
+        if urls and not radars and not timed_rows:
             return
 
         last_csv_reload = time.time()
@@ -805,7 +841,7 @@ async def monitor_stock():
         buyer_runs = {}
         launcher_started = {}  # url -> time.time() of the last launcher start
         check_streaks = {}  # url -> StreakAlert for failed stock checks
-        # Warm buyers: logged-in browsers parked on the products during the window.
+        # Warm buyers: logged-in browsers parked on the products while needed.
         pool = warm_buyer.WarmPool(p, alert)
         stock_seen = set()  # urls in stock right now: one alert per restock, not per poll
         last_stock = {}     # url -> last stock number seen (printed when it changes)
@@ -814,29 +850,55 @@ async def monitor_stock():
         blind_since = None
         ever_checked = False
         beat = {"t": time.time(), "checks": 0}
+        was_drop_time = False
+        last_active = []    # settings of the rows the pool was last asked to hold
 
         while True:
             drop_time = is_drop_time()
             if time.time() - last_csv_reload > 10:
                 new_rows = warm_buyer.read_task_rows()
-                if [r.settings for r in new_rows] != [r.settings for r in task_rows]:
-                    task_rows = new_rows
-                    urls = list(dict.fromkeys(r.url for r in task_rows))
-                    print(f"\n🔄 tasks.csv changed! Monitoring {len(urls)} products...")
-                    if drop_time and was_drop_time:
-                        pool.start_warm_up(task_rows)   # in the background: the radar keeps polling
+                if [r.settings for r in new_rows] != [r.settings for r in all_rows]:
+                    all_rows = new_rows
+                    restock_rows, timed_rows = split(all_rows)
+                    urls = list(dict.fromkeys(r.url for r in restock_rows))
+                    print(f"\n🔄 {ts()} tasks.csv changed!")
+                    print_tasks()
+                    await ensure_radars()
+                    last_active = None          # re-sync the warm buyers below
                 last_csv_reload = time.time()
 
+            # Warm buyers: open what's needed now, close what isn't.
             if drop_time and not was_drop_time:
                 print(f"\n🔥 {ts()} Restock window open: warming up buyers in the background...")
-                pool.start_warm_up(task_rows)
             elif was_drop_time and not drop_time:
-                print(f"\n🌙 {ts()} Restock window closed: closing warm buyers...")
-                await pool.shutdown()
+                print(f"\n🌙 {ts()} Restock window closed.")
             was_drop_time = drop_time
-            if not urls or (not drop_time and not OFF_WINDOW_POLL_SECONDS):
-                print(f"💤 Outside the restock windows. Sleeping 1 min...", end="\r")
-                await asyncio.sleep(60); continue
+            act = active_rows()
+            act_settings = sorted(r.settings for r in act)
+            if act_settings != last_active:
+                before = {s[0] for s in (last_active or []) if s[5] is not None}
+                now_timed = {r.task_id for r in act if r.timed}
+                for name in sorted(now_timed - before):
+                    r = next(x for x in act if x.task_id == name)
+                    print(f"\n⏱️ {ts()} Timed task {name} starts {r.start_text}: opening its buyer now.", flush=True)
+                for name in sorted(before - now_timed):
+                    print(f"\n⏱️ {ts()} Timed task {name} is over: closing its buyer.", flush=True)
+                if act:
+                    pool.start_warm_up(act)     # in the background: the radar keeps polling
+                elif last_active:
+                    print(f"\n🌙 {ts()} No task needs a warm buyer now: closing them...", flush=True)
+                    await pool.shutdown()
+                last_active = act_settings
+
+            if not urls or not radars or (not drop_time and not OFF_WINDOW_POLL_SECONDS):
+                upcoming = sorted((r for r in timed_rows if r.start_at > time.time()), key=lambda r: r.start_at)
+                nxt = ""
+                if upcoming:
+                    left = upcoming[0].start_at - time.time()
+                    nxt = f" Next timed task: {upcoming[0].task_id} in {int(left // 3600)}h{int(left % 3600 // 60):02d}m."
+                print(f"💤 {ts()} {'No restock tasks to watch.' if not urls else 'Outside the restock windows.'}"
+                      f"{nxt} Waiting...   ", end="\r")
+                await asyncio.sleep(60 if not timed_rows else 10); continue
             poll_speed = (FAST_POLL_SECONDS if is_kill_zone()
                           else WINDOW_POLL_SECONDS if drop_time else OFF_WINDOW_POLL_SECONDS)
 
@@ -897,9 +959,11 @@ async def monitor_stock():
                 stock_seen.add(url)
 
                 fired = pool.trigger(url)       # warm buyers: Buy Now within ~1.5 s
-                url_rows = [r for r in task_rows if r.url == url]
+                url_rows = [r for r in restock_rows if r.url == url]
                 warm = pool.warm_profiles() & {r.profile for r in url_rows}
-                cold_rows = [r for r in url_rows if r.profile not in warm and not limit_reached(r)]
+                # launcher.py can't enforce a max price, so those rows are warm-only.
+                cold_rows = [r for r in url_rows if r.profile not in warm and r.max_price is None
+                             and not limit_reached(r)]
                 launched = False
                 running = buyer_runs.get(url)
                 if cold_rows and (running is None or running.done()) \
@@ -932,8 +996,13 @@ async def monitor_stock():
                 stock = " | ".join(f"{label(u)} {last_stock.get(u, '?')}" for u in urls)
                 caps = ", ".join(f"{r.name} {r.captchas}" + ("" if r.ready else " (clearing)") for r in radars)
                 where = "fast" if is_kill_zone() else "in window" if drop_time else "outside windows"
+                upcoming = sorted((r for r in timed_rows if r.start_at > time.time()), key=lambda r: r.start_at)
+                nxt = ""
+                if upcoming:
+                    left = upcoming[0].start_at - time.time()
+                    nxt = f" · next timed: {upcoming[0].task_id} in {int(left // 3600)}h{int(left % 3600 // 60):02d}m"
                 print(f"\n💓 {ts()} radar {where}: {beat['checks'] / mins:.0f} checks/min · stock: {stock} · "
-                      f"CAPTCHAs: {caps} · warm buyers: {pool.summary() if drop_time else 'closed'}", flush=True)
+                      f"CAPTCHAs: {caps} · warm buyers: {pool.summary() if pool.rows else 'closed'}{nxt}", flush=True)
                 beat.update(t=time.time(), checks=0)
 
             await asyncio.sleep(poll_speed)

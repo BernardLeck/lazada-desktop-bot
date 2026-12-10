@@ -62,6 +62,12 @@ async def run_all_tasks():
             continue
         if (row.get('profile_name') or 'chrome_profile').strip() in skip_profiles:
             continue
+        # Timed tasks and max-price tasks are bought only by monitor.py's warm
+        # buyers: this path can't fire on time or check the checkout total.
+        if (row.get('start_time') or '').strip() or (row.get('max_price') or '').strip():
+            log_task(row.get('task_id', 'Task ?'), "Has a start_time / max_price: only monitor.py's warm "
+                                                   "buyers buy it. Skipped here.", "warn")
+            continue
 
         qty_str = row.get('quantity')
         qty = int(qty_str) if qty_str and qty_str.strip().isdigit() else 1

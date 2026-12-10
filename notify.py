@@ -42,8 +42,11 @@ async def order_placed(
     order_id: str = "",
     source: str = "browser",
     link: str = "",
+    title: str = "",
+    price: str = "",
 ) -> None:
-    """`link`: where to view / pay for the order (request mode knows it)."""
+    """`link`: where to view / pay for the order. `title` / `price`: what the
+    checkout page showed (warm buyers know them)."""
     ts = datetime.datetime.now(_SGT).strftime("%d %b %Y %H:%M:%S SGT")
     item_name = url.split("/products/")[-1].split("?")[0]
     fields = [
@@ -53,8 +56,10 @@ async def order_placed(
         {"name": "Qty",      "value": str(qty),             "inline": True},
         {"name": "Order ID", "value": order_id or "—",     "inline": True},
         {"name": "Time",     "value": ts,                   "inline": True},
-        {"name": "Item",     "value": url,                  "inline": False},
     ]
+    if price:
+        fields.append({"name": "Total", "value": price, "inline": True})
+    fields.append({"name": "Item", "value": f"[{title[:200]}]({url})" if title else url, "inline": False})
     if link:
         fields.append({"name": "Pay / view order", "value": link, "inline": False})
     await _post({"embeds": [{
