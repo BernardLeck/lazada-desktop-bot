@@ -5,7 +5,6 @@ import datetime
 import httpx
 import sys
 import random
-import math
 from pathlib import Path
 from playwright.async_api import async_playwright
 from bot_secrets import load_secrets
@@ -21,6 +20,9 @@ bot_logger.setup("monitor")
 # Imported after the log is set up, so buyer output lands in the monitor's log.
 import ledger
 import warm_buyer
+# CAPTCHA helpers shared with the buyers (one copy, in fast_buyer.py). The radar
+# keeps its own slider list and image-grid solver: they differ on purpose.
+from fast_buyer import STEALTH_FALLBACK_JS, human_drag_coords, _find_bframe, solve_geetest_capsolver
 
 # Every file is looked up next to this script, whatever folder you start it from.
 BASE = Path(__file__).resolve().parent
@@ -85,47 +87,8 @@ def is_kill_zone():
 def windows_text():
     return ", ".join(f"{s:%H:%M}-{e:%H:%M} (fast {fs:%H:%M}-{fe:%H:%M})" for s, e, fs, fe in WINDOWS)
 
-STEALTH_FALLBACK_JS = """
-Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-Object.defineProperty(navigator, 'languages', { get: () => ['en-SG', 'en-US', 'en'] });
-window.chrome = window.chrome || {};
-window.chrome.runtime = window.chrome.runtime || { OnInstalledReason: {}, OnRestartRequiredReason: {}, PlatformArch: {}, PlatformOs: {}, RequestUpdateCheckStatus: {} };
-window.chrome.app = { isInstalled: false };
-window.chrome.csi = function() {};
-window.chrome.loadTimes = function() {};
-"""
 
-_RECAPTCHA_PARAMS_JS = r"""
-() => {
-    const el = document.querySelector('[data-sitekey]');
-    if (el) return { version: 2, siteKey: el.getAttribute('data-sitekey') };
-    for (const s of document.querySelectorAll('script')) {
-        const t = s.textContent || '';
-        const m = t.match(/sitekey['":\s]+['"]([^'"]{20,})['"]/);
-        if (m) return { version: 2, siteKey: m[1] };
-    }
-    const fr = document.querySelector('iframe[src*="recaptcha"]');
-    if (fr) {
-        const m = (fr.src || '').match(/[?&]k=([^&]+)/);
-        if (m) return { version: 2, siteKey: m[1] };
-    }
-    return null;
-}
-"""
 
-_GEETEST_PARAMS_JS = r"""
-() => {
-    const btn = document.querySelector('[captchaId]');
-    if (btn) return { version: 4, captchaId: btn.getAttribute('captchaId') };
-    for (const s of document.querySelectorAll('script')) {
-        const t = s.textContent || '';
-        const gt = (t.match(/['"]gt['"]\s*:\s*['"]([a-f0-9]{32})['"]/) || [])[1];
-        const ch = (t.match(/['"]challenge['"]\s*:\s*['"]([a-z0-9_]{32,})['"]/) || [])[1];
-        if (gt && ch) return { version: 3, gt, challenge: ch };
-    }
-    return null;
-}
-"""
 
 _SLIDER_SELECTORS = [
     '[id*="nc_"][id*="n1z"]', '[class*="nc_iconfont"]', '[class*="btn_slide"]',
@@ -135,189 +98,13 @@ _SLIDER_SELECTORS = [
 # ==========================================
 # SOLVERS
 # ==========================================
-async def solve_capsolver(page, task_id):
-    print(f"\n[{task_id}] Solving reCAPTCHA via {captcha_mod.PROVIDER}...", flush=True)
-    try:
-        sitekey = None
 
-        # Method 1: scan every frame for data-sitekey / inline script / child iframe
-        for frame in page.frames:
-            try:
-                params = await frame.evaluate(_RECAPTCHA_PARAMS_JS)
-                if params and params.get("siteKey"):
-                    sitekey = params["siteKey"]
-                    break
-            except: pass
 
-        # Method 2: read k= directly from the reCAPTCHA anchor iframe URL
-        # (catches the case where the widget is nested inside a Lazada modal iframe)
-        if not sitekey:
-            for frame in page.frames:
-                url = frame.url or ""
-                if "recaptcha" in url and "k=" in url:
-                    sitekey = url.split("k=")[1].split("&")[0]
-                    break
 
-        if not sitekey:
-            print(f"[{task_id}] No sitekey found ({len(page.frames)} frames checked)", flush=True)
-            return False
-
-        print(f"[{task_id}] Sitekey found. Requesting token from {captcha_mod.PROVIDER}...", flush=True)
-        token = await captcha_mod.solve_recaptcha_v2(page.url, sitekey)
-        if not token:
-            print(f"[{task_id}] All captcha providers returned no token", flush=True)
-            return False
-
-        print(f"[{task_id}] Token received! Injecting...", flush=True)
-
-        # PRIMARY: postMessage from inside the reCAPTCHA anchor frame to its
-        # parent (the Lazada modal). This is exactly what reCAPTCHA itself sends
-        # when the user passes — it triggers reCAPTCHA's own postMessage listener
-        # in the parent, which sets g-recaptcha-response AND fires the callback.
-        for frame in page.frames:
-            fu = frame.url or ""
-            if "recaptcha" in fu and "anchor" in fu:
-                try:
-                    await frame.evaluate("""(token) => {
-                        const fmts = [
-                            JSON.stringify({source:'recaptcha',data:{action:'populate',rresp:token}}),
-                            JSON.stringify({source:'recaptcha',data:{action:'populated',rresp:token}}),
-                            JSON.stringify({source:'recaptcha',data:{action:'rcv',rresp:token}}),
-                        ];
-                        fmts.forEach(m => window.parent.postMessage(m, '*'));
-                    }""", token)
-                    print(f"[{task_id}] PostMessage sent from anchor frame", flush=True)
-                except Exception as _e:
-                    print(f"[{task_id}] PostMessage failed: {_e}", flush=True)
-                break
-
-        # FALLBACK: direct textarea fill + event dispatch + callback hunt
-        inject_js = """(token) => {
-            const ta = document.getElementById('g-recaptcha-response');
-            if (ta) {
-                ta.value = token;
-                ta.style.display = 'block';
-                ta.dispatchEvent(new Event('change', {bubbles: true}));
-                ta.dispatchEvent(new Event('input',  {bubbles: true}));
-            }
-            for (const el of document.querySelectorAll('[data-callback]')) {
-                const cbName = el.getAttribute('data-callback');
-                if (cbName && typeof window[cbName] === 'function') {
-                    window[cbName](token);
-                    return 'data-callback:' + cbName;
-                }
-            }
-            const cfg = window.___grecaptcha_cfg;
-            if (cfg && cfg.clients) {
-                for (const client of Object.values(cfg.clients)) {
-                    for (const k of ['callback', 'l', 'L', 'F', 'U', 'h', 'aa']) {
-                        if (typeof client[k] === 'function') {
-                            client[k](token);
-                            return 'grecaptcha-cfg:' + k;
-                        }
-                    }
-                }
-            }
-            return null;
-        }"""
-        for f in page.frames:
-            fu = f.url or ""
-            if "recaptcha" in fu and ("anchor" in fu or "bframe" in fu):
-                continue
-            try:
-                result = await f.evaluate(inject_js, token)
-                if result:
-                    print(f"[{task_id}] Callback fired ({result}) in {fu[:60] or 'main'}", flush=True)
-            except: pass
-
-        await asyncio.sleep(4)
-        return True
-    except Exception as e:
-        print(f"[{task_id}] reCAPTCHA solver error: {e}", flush=True)
-    return False
-
-async def solve_geetest_capsolver(page, task_id):
-    print(f"\n[{task_id}] Solving GeeTest via {captcha_mod.PROVIDER}...", flush=True)
-    try:
-        params = await page.evaluate(_GEETEST_PARAMS_JS)
-        if not params:
-            return False
-        sol = await captcha_mod.solve_geetest(page.url, params)
-        if not sol:
-            return False
-        print(f"[{task_id}] GeeTest solved! Injecting...", flush=True)
-        await page.evaluate("""(sol) => {
-            ['validate','seccode','challenge'].forEach(k => {
-                document.querySelectorAll(`input[name="geetest_${k}"]`).forEach(i => { i.value = sol[k] || ''; });
-            });
-            if (window.geetest_callback) window.geetest_callback(sol);
-        }""", sol)
-        await asyncio.sleep(1)
-        return True
-    except Exception as e:
-        print(f"[{task_id}] GeeTest solver error: {e}", flush=True)
-    return False
-
-async def human_click_at(page, x: float, y: float):
-    sx = x + random.uniform(-150, 150)
-    sy = y + random.uniform(80, 150)
-    cx = (sx + x) / 2 + random.uniform(-40, 40)
-    cy = (sy + y) / 2 + random.uniform(-40, 40)
-    await page.mouse.move(sx, sy)
-    steps = random.randint(15, 25)
-    for i in range(1, steps + 1):
-        t = 1 - (1 - i / steps) ** 2
-        px = (1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t ** 2 * x
-        py = (1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t ** 2 * y
-        await page.mouse.move(px, py)
-        await asyncio.sleep(random.uniform(0.01, 0.03))
-    await asyncio.sleep(random.uniform(0.1, 0.2))
-    await page.mouse.down()
-    await asyncio.sleep(random.uniform(0.05, 0.1))
-    await page.mouse.up()
-
-async def human_drag_coords(page, start_x: float, start_y: float, end_x: float) -> None:
-    distance = end_x - start_x
-    sy = start_y
-    await page.mouse.move(start_x - random.uniform(40, 120), sy - random.uniform(20, 60), steps=random.randint(6, 12))
-    await asyncio.sleep(random.uniform(0.05, 0.1))
-    await page.mouse.move(start_x + random.uniform(-2, 2), sy + random.uniform(-2, 2), steps=random.randint(4, 7))
-    await asyncio.sleep(random.uniform(0.08, 0.15))
-    await page.mouse.down()
-    await asyncio.sleep(random.uniform(0.05, 0.1))
-    total_steps = random.randint(30, 45)
-    step_delay = random.uniform(0.5, 0.8) / total_steps
-    target = distance + random.uniform(5, 10)
-    wobble_amp = random.uniform(2, 4)
-    for i in range(total_steps):
-        t = i / total_steps
-        eased = 3 * (1 - t)**2 * t * 0.2 + 3 * (1 - t) * t**2 * 0.9 + t**3
-        await page.mouse.move(start_x + target * eased,
-                              sy + math.sin(t * math.pi) * wobble_amp + random.uniform(-1, 1))
-        await asyncio.sleep(step_delay * random.uniform(0.8, 1.2))
-    await asyncio.sleep(random.uniform(0.08, 0.15))
-    await page.mouse.up()
 
 # ==========================================
 # IMAGE GRID CHALLENGE SOLVER
 # ==========================================
-async def _find_bframe(page):
-    """Return (frame_ref, iframe_element) for the reCAPTCHA bframe popup."""
-    bframe, bframe_el = None, None
-    for frame in page.frames:
-        if "recaptcha" in (frame.url or "") and "bframe" in (frame.url or ""):
-            bframe = frame
-            break
-    # Find the <iframe> element for coordinate-based fallback clicking
-    for frame in [page.main_frame] + list(page.frames):
-        try:
-            el = await frame.query_selector('iframe[src*="bframe"]')
-            if el:
-                bframe_el = el
-                break
-        except:
-            pass
-    return bframe, bframe_el
 
 
 async def solve_recaptcha_image_challenge(page, task_id: str) -> bool:
