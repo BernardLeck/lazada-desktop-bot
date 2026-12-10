@@ -1,11 +1,14 @@
 """Loads tokens, keys and proxy logins from secrets.json (next to this file),
 so they never have to be written into the .py files.
 
-Keys used by launcher.py / monitor.py / fast_buyer.py:
-    capsolver_api_key            CapSolver key
-    monitor_discord_webhook_url  Discord webhook for monitor.py alerts
+Keys used by launcher.py / monitor.py / fast_buyer.py / captcha.py:
+    captcha_provider             "capsolver" / "2captcha" / "capmonster"
+    capsolver_api_key, 2captcha_api_key, capmonster_api_key
+    monitor_discord_webhook_url  Discord webhook for alerts and orders
                                  (falls back to discord_webhook_url)
-    fast_buyer_proxies           {"profile_name": "host:port:user:pass"}
+    fast_buyer_proxies           buyer profiles: {"chrome_profile_1": "host:port:user:pass", ...}
+    radar_proxies                optional, radars: {"radar_profile_2": "host:port:user:pass"}
+    disabled_proxies             parked entries the bot ignores
 """
 import json
 from pathlib import Path

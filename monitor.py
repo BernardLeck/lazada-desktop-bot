@@ -31,6 +31,7 @@ TASKS_CSV = BASE / "tasks.csv"
 # ==========================================
 # Keys live in secrets.json, not in code (see bot_secrets.py).
 _SECRETS = load_secrets()
+RADAR_PROXIES = _SECRETS.get("radar_proxies") or {}   # optional, see open_radar()
 DISCORD_WEBHOOK_URL = (_SECRETS.get("monitor_discord_webhook_url")
                        or _SECRETS.get("discord_webhook_url") or "")
 
@@ -743,11 +744,21 @@ class Radar:
 
 
 async def open_radar(p, name, first_url):
-    ctx = await p.chromium.launch_persistent_context(
-        user_data_dir=str(BASE / name), headless=False, channel="chrome",
+    kwargs = dict(
+        user_data_dir=str(BASE / name), headless=False,
         chromium_sandbox=True,  # Playwright turns Chrome's security sandbox off unless asked
         ignore_default_args=["--enable-automation"], args=["--disable-blink-features=AutomationControlled"]
     )
+    # Optional: secrets.json "radar_proxies": {"radar_profile_2": "host:port:user:pass"}.
+    # With the two radars on different addresses, Lazada can't challenge both
+    # at once (on the home connection they were blind together 3 times on 2026-12-10).
+    proxy = warm_buyer.fb.parse_proxy(RADAR_PROXIES.get(name))
+    if proxy:
+        kwargs["proxy"] = proxy      # bundled Chromium: real Chrome drops proxy logins
+        print(f"📡 {name} uses its own proxy.", flush=True)
+    else:
+        kwargs["channel"] = "chrome"
+    ctx = await p.chromium.launch_persistent_context(**kwargs)
     page = ctx.pages[0] if ctx.pages else await ctx.new_page()
     await page.add_init_script(STEALTH_FALLBACK_JS)
     radar = Radar(name, ctx, page)

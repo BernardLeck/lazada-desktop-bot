@@ -506,21 +506,23 @@ async def click_and_wait_for_update(page: Page, locator, task_id: str) -> None:
 # ==========================================
 # OPENING A PROFILE (shared with warm_buyer.py)
 # ==========================================
+def parse_proxy(text):
+    """'host:port:user:pass' (secrets.json format) -> Playwright proxy settings,
+    or None if empty / not in that format."""
+    parts = str(text or "").strip().split(":")
+    if len(parts) != 4 or not all(parts):
+        return None
+    proxy = {"server": f"http://{parts[0]}:{parts[1]}", "username": parts[2], "password": parts[3]}
+    if PROXY_DIRECT_HOSTS:
+        proxy["bypass"] = PROXY_DIRECT_HOSTS
+    return proxy
+
 async def launch_profile(p, profile_name: str, log_as: str = "System"):
     """Opens a profile's own browser window: with its proxy from secrets.json
     when it has one, otherwise real Chrome. Returns the persistent context."""
-    proxy_config = None
-    if profile_name in PROXIES:
-        parts = PROXIES[profile_name].split(":")
-        if len(parts) == 4:
-            proxy_config = {
-                "server": f"http://{parts[0]}:{parts[1]}",
-                "username": parts[2],
-                "password": parts[3],
-            }
-            if PROXY_DIRECT_HOSTS:
-                proxy_config["bypass"] = PROXY_DIRECT_HOSTS
-            log_task(log_as, f"Proxy: {parts[0]}", "info")
+    proxy_config = parse_proxy(PROXIES.get(profile_name))
+    if proxy_config:
+        log_task(log_as, f"Proxy: {proxy_config['server'].split('//')[1].split(':')[0]}", "info")
 
     # Real Chrome (channel="chrome") silently drops Playwright's proxy credentials,
     # causing ERR_INVALID_AUTH_CREDENTIALS. Use bundled Chromium when a proxy is set;
