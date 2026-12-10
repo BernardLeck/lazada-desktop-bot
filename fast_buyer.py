@@ -45,6 +45,13 @@ KEEP_OPEN_AFTER_ORDER_SECONDS = 120
 # ==========================================
 # Lives in secrets.json as "fast_buyer_proxies": {"profile_name": "host:port:user:pass"}
 PROXIES = load_secrets().get("fast_buyer_proxies") or {}
+# Hosts a proxied profile would load DIRECTLY instead of through its proxy.
+# Keep this EMPTY: tried 2026-12-10 with Lazada's file servers
+# (*.lazcdn.com, *.alicdn.com, *.slatic.net) to win back the ~1 s a proxy costs
+# at checkout, and the very first checkout got an anti-bot slider that then
+# failed ("error:8qsKDa") — Lazada's anti-bot scripts come from *.alicdn.com and
+# seeing them from a different address than the page breaks the check.
+PROXY_DIRECT_HOSTS = ""
 
 # ==========================================
 # LEDGER (PURCHASE MEMORY)
@@ -511,6 +518,8 @@ async def launch_profile(p, profile_name: str, log_as: str = "System"):
                 "username": parts[2],
                 "password": parts[3],
             }
+            if PROXY_DIRECT_HOSTS:
+                proxy_config["bypass"] = PROXY_DIRECT_HOSTS
             log_task(log_as, f"Proxy: {parts[0]}", "info")
 
     # Real Chrome (channel="chrome") silently drops Playwright's proxy credentials,
