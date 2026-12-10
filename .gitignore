@@ -1,0 +1,21 @@
+# Keys, logged-in browser sessions, purchase history and screenshots
+# (checkout screenshots show your name, phone and address). Never commit these.
+secrets.json
+chrome_profile*/
+radar_profile*/
+purchases.json
+purchases.json.lock
+purchases.corrupt-*.json
+*.tmp
+*.png
+*.log
+debug/
+radar_throttle.json
+__pycache__/
+_archive/
+# Recorded checkout traffic (personal data, session tokens) and saved debug pages
+api_capture.json
+*_checkout_debug.html
+# Claude Code's local settings and its separate work folders
+.claude/settings.local.json
+.worktrees/
