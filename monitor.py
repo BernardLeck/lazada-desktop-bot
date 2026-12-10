@@ -1,5 +1,6 @@
 import asyncio
 import time
+import traceback
 import datetime
 import httpx
 import sys
@@ -814,6 +815,7 @@ async def monitor_stock():
         blind_since = None
         ever_checked = False
         beat = {"t": time.time(), "checks": 0}
+        loop_errors = StreakAlert(5)
 
         while True:
             drop_time = is_drop_time()
@@ -840,103 +842,141 @@ async def monitor_stock():
             poll_speed = (FAST_POLL_SECONDS if is_kill_zone()
                           else WINDOW_POLL_SECONDS if drop_time else OFF_WINDOW_POLL_SECONDS)
 
-            # Pick the next radar that isn't busy with a CAPTCHA.
-            ready = [r for r in radars if r.ready]
-            if not ready:
-                if blind_since is None:
-                    blind_since = time.time()
-                    print(f"\n⏸️ {ts()} " + ("Every radar is clearing a CAPTCHA: stock isn't being checked right now."
-                                             if ever_checked else "Radar browsers are loading..."), flush=True)
-                await asyncio.sleep(0.5); continue
-            if blind_since is not None:
-                print(f"\n▶️ {ts()} " + (f"Checking stock again after {time.time() - blind_since:.0f}s."
-                                         if ever_checked else "Radar ready. Checking stock."), flush=True)
-                blind_since = None
-            ever_checked = True
-            radar = ready[turn % len(ready)]
-            turn += 1
+            radar = None
+            try:
+                # Pick the next radar that isn't busy with a CAPTCHA.
+                ready = [r for r in radars if r.ready]
+                if not ready:
+                    if blind_since is None:
+                        blind_since = time.time()
+                        print(f"\n⏸️ {ts()} " + ("Every radar is clearing a CAPTCHA: stock isn't being checked right now."
+                                                 if ever_checked else "Radar browsers are loading..."), flush=True)
+                    await asyncio.sleep(0.5); continue
+                if blind_since is not None:
+                    print(f"\n▶️ {ts()} " + (f"Checking stock again after {time.time() - blind_since:.0f}s."
+                                             if ever_checked else "Radar ready. Checking stock."), flush=True)
+                    blind_since = None
+                ever_checked = True
+                radar = ready[turn % len(ready)]
+                turn += 1
 
-            if await check_for_captcha(radar.page):
-                radar.start_fixing(urls[0])
+                if await check_for_captcha(radar.page):
+                    radar.start_fixing(urls[0])
+                    continue
+
+                results = await asyncio.gather(*(check_product(radar.page, url, radar.ua) for url in urls))
+                beat["checks"] += len(urls)
+
+                for url, res in zip(urls, results):
+                    streak = check_streaks.setdefault(url, StreakAlert(FAIL_ALERT_AFTER))
+                    if res["state"] in ("error", "blocked"):
+                        print(f"\n⚠️ {ts()} {radar.name}: check failed for {label(url)}: {res['why']}", flush=True)
+                        await streak.failed(f"Radar can't check {url}: {FAIL_ALERT_AFTER} checks in a row "
+                                            f"failed. Last error: {res['why']}")
+                        continue
+                    await streak.worked(f"Radar is checking {url} again.")
+                    if url not in variant_noted:
+                        variant_noted.add(url)
+                        print(f"\n🔎 {ts()} {label(url)}: " + (f"checking your variant (sku {res.get('sku')})."
+                              if res.get("variant") else "variant not in Lazada's data, so checking the whole product."))
+                    if last_stock.get(url) != res.get("max"):
+                        if url in last_stock:
+                            print(f"\n📦 {ts()} {label(url)}: stock {last_stock[url]} -> {res.get('max')}", flush=True)
+                        last_stock[url] = res.get("max")
+
+                if any(r["state"] == "blocked" for r in results) or await check_for_captcha(radar.page):
+                    print(f"\n🚨 {ts()} {radar.name} is blocked. Clearing it in the background...", flush=True)
+                    radar.start_fixing(urls[0])
+                    # Answers it did get this round still count below.
+
+                # No cool-down: the radar keeps watching while buyers work, so a
+                # buyer that missed can be fired again while stock lasts.
+                for url, res in zip(urls, results):
+                    if res["state"] == "out":
+                        stock_seen.discard(url)
+                        continue
+                    if res["state"] != "in_stock":   # check failed: keep what we knew
+                        continue
+                    first = url not in stock_seen
+                    stock_seen.add(url)
+
+                    fired = pool.trigger(url)       # warm buyers: Buy Now within ~1.5 s
+                    url_rows = [r for r in task_rows if r.url == url]
+                    warm = pool.warm_profiles() & {r.profile for r in url_rows}
+                    cold_rows = [r for r in url_rows if r.profile not in warm and not limit_reached(r)]
+                    launched = False
+                    running = buyer_runs.get(url)
+                    if cold_rows and (running is None or running.done()) \
+                            and time.time() - launcher_started.get(url, 0) > LAUNCHER_RESTART_GAP:
+                        buyer_runs[url] = asyncio.create_task(run_buyer_process(url, skip_profiles=sorted(warm)))
+                        launcher_started[url] = time.time()
+                        launched = True
+
+                    if first:
+                        how = []
+                        if fired:
+                            how.append(f"{fired} warm buyer(s) fired")
+                        if launched:
+                            how.append("launcher started for " + ", ".join(sorted({r.profile for r in cold_rows})))
+                        print(f"\n🚨 {ts()} RESTOCK DETECTED by {radar.name}: {res.get('title')} -> "
+                              f"{'; '.join(how) or 'no buyer free (all busy, paused or done)'}", flush=True)
+                        if DISCORD_WEBHOOK_URL and "YOUR_WEBHOOK" not in DISCORD_WEBHOOK_URL:
+                            try:
+                                async with httpx.AsyncClient() as client:
+                                    await client.post(DISCORD_WEBHOOK_URL, json={"content": f"🚨 **RESTOCK DETECTED** 🚨\n**Product:** {res.get('title')}\n**Link:** {res.get('url')}"}, timeout=10)
+                            except Exception as e:
+                                print(f"[Discord] Restock alert not sent: {e}")
+                    elif fired or launched:
+                        print(f"\n🔁 {ts()} Still in stock: fired {fired} warm buyer(s) again"
+                              + ("; launcher restarted" if launched else ""), flush=True)
+
+                every = HEARTBEAT_SECONDS if drop_time else HEARTBEAT_SECONDS * 10
+                if time.time() - beat["t"] >= every:
+                    mins = (time.time() - beat["t"]) / 60
+                    stock = " | ".join(f"{label(u)} {last_stock.get(u, '?')}" for u in urls)
+                    caps = ", ".join(f"{r.name} {r.captchas}" + ("" if r.ready else " (clearing)") for r in radars)
+                    where = "fast" if is_kill_zone() else "in window" if drop_time else "outside windows"
+                    print(f"\n💓 {ts()} radar {where}: {beat['checks'] / mins:.0f} checks/min · stock: {stock} · "
+                          f"CAPTCHAs: {caps} · warm buyers: {pool.summary() if drop_time else 'closed'}", flush=True)
+                    beat.update(t=time.time(), checks=0)
+
+            except Exception as e:
+                # One bad round (e.g. a page navigating mid-check) must not stop the radar.
+                print(f"\n⚠️ {ts()} Radar round failed, carrying on: {type(e).__name__}: "
+                      f"{str(e).splitlines()[0][:150] if str(e) else ''}", flush=True)
+                traceback.print_exc()
+                await loop_errors.failed("The radar keeps hitting errors (5 rounds in a row). Check the log.")
+                if radar is not None and urls:
+                    radar.start_fixing(urls[0])
+                await asyncio.sleep(1)
                 continue
-
-            results = await asyncio.gather(*(check_product(radar.page, url, radar.ua) for url in urls))
-            beat["checks"] += len(urls)
-
-            for url, res in zip(urls, results):
-                streak = check_streaks.setdefault(url, StreakAlert(FAIL_ALERT_AFTER))
-                if res["state"] in ("error", "blocked"):
-                    print(f"\n⚠️ {ts()} {radar.name}: check failed for {label(url)}: {res['why']}", flush=True)
-                    await streak.failed(f"Radar can't check {url}: {FAIL_ALERT_AFTER} checks in a row "
-                                        f"failed. Last error: {res['why']}")
-                    continue
-                await streak.worked(f"Radar is checking {url} again.")
-                if url not in variant_noted:
-                    variant_noted.add(url)
-                    print(f"\n🔎 {ts()} {label(url)}: " + (f"checking your variant (sku {res.get('sku')})."
-                          if res.get("variant") else "variant not in Lazada's data, so checking the whole product."))
-                if last_stock.get(url) != res.get("max"):
-                    if url in last_stock:
-                        print(f"\n📦 {ts()} {label(url)}: stock {last_stock[url]} -> {res.get('max')}", flush=True)
-                    last_stock[url] = res.get("max")
-
-            if any(r["state"] == "blocked" for r in results) or await check_for_captcha(radar.page):
-                print(f"\n🚨 {ts()} {radar.name} is blocked. Clearing it in the background...", flush=True)
-                radar.start_fixing(urls[0])
-                # Answers it did get this round still count below.
-
-            # No cool-down: the radar keeps watching while buyers work, so a
-            # buyer that missed can be fired again while stock lasts.
-            for url, res in zip(urls, results):
-                if res["state"] == "out":
-                    stock_seen.discard(url)
-                    continue
-                if res["state"] != "in_stock":   # check failed: keep what we knew
-                    continue
-                first = url not in stock_seen
-                stock_seen.add(url)
-
-                fired = pool.trigger(url)       # warm buyers: Buy Now within ~1.5 s
-                url_rows = [r for r in task_rows if r.url == url]
-                warm = pool.warm_profiles() & {r.profile for r in url_rows}
-                cold_rows = [r for r in url_rows if r.profile not in warm and not limit_reached(r)]
-                launched = False
-                running = buyer_runs.get(url)
-                if cold_rows and (running is None or running.done()) \
-                        and time.time() - launcher_started.get(url, 0) > LAUNCHER_RESTART_GAP:
-                    buyer_runs[url] = asyncio.create_task(run_buyer_process(url, skip_profiles=sorted(warm)))
-                    launcher_started[url] = time.time()
-                    launched = True
-
-                if first:
-                    how = []
-                    if fired:
-                        how.append(f"{fired} warm buyer(s) fired")
-                    if launched:
-                        how.append("launcher started for " + ", ".join(sorted({r.profile for r in cold_rows})))
-                    print(f"\n🚨 {ts()} RESTOCK DETECTED by {radar.name}: {res.get('title')} -> "
-                          f"{'; '.join(how) or 'no buyer free (all busy, paused or done)'}", flush=True)
-                    if DISCORD_WEBHOOK_URL and "YOUR_WEBHOOK" not in DISCORD_WEBHOOK_URL:
-                        try:
-                            async with httpx.AsyncClient() as client:
-                                await client.post(DISCORD_WEBHOOK_URL, json={"content": f"🚨 **RESTOCK DETECTED** 🚨\n**Product:** {res.get('title')}\n**Link:** {res.get('url')}"}, timeout=10)
-                        except Exception as e:
-                            print(f"[Discord] Restock alert not sent: {e}")
-                elif fired or launched:
-                    print(f"\n🔁 {ts()} Still in stock: fired {fired} warm buyer(s) again"
-                          + ("; launcher restarted" if launched else ""), flush=True)
-
-            every = HEARTBEAT_SECONDS if drop_time else HEARTBEAT_SECONDS * 10
-            if time.time() - beat["t"] >= every:
-                mins = (time.time() - beat["t"]) / 60
-                stock = " | ".join(f"{label(u)} {last_stock.get(u, '?')}" for u in urls)
-                caps = ", ".join(f"{r.name} {r.captchas}" + ("" if r.ready else " (clearing)") for r in radars)
-                where = "fast" if is_kill_zone() else "in window" if drop_time else "outside windows"
-                print(f"\n💓 {ts()} radar {where}: {beat['checks'] / mins:.0f} checks/min · stock: {stock} · "
-                      f"CAPTCHAs: {caps} · warm buyers: {pool.summary() if drop_time else 'closed'}", flush=True)
-                beat.update(t=time.time(), checks=0)
-
+            await loop_errors.worked("The radar is running normally again.")
             await asyncio.sleep(poll_speed)
 
+def main():
+    """Runs the monitor; if it ever crashes, logs why, alerts, and restarts it."""
+    while True:
+        try:
+            asyncio.run(monitor_stock())
+            return                      # ended on its own (e.g. no usable tasks)
+        except KeyboardInterrupt:
+            print("\nStopped (Ctrl+C).")
+            return
+        except Exception as e:
+            traceback.print_exc()
+            msg = (f"💥 The monitor crashed ({type(e).__name__}: {str(e).splitlines()[0][:120] if str(e) else ''}). "
+                   "Restarting it in 10 s. Details are in the log.")
+            print(f"\n{ts()} {msg}", flush=True)
+            try:
+                asyncio.run(alert(msg))
+            except Exception:
+                pass
+            try:
+                time.sleep(10)
+            except KeyboardInterrupt:
+                print("\nStopped (Ctrl+C).")
+                return
+
+
 if __name__ == "__main__":
-    asyncio.run(monitor_stock())
+    main()
