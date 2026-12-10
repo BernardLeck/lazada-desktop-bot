@@ -17,7 +17,8 @@ _log_file = None
 
 
 class _Tee:
-    """Tees every write to both the original stdout and the log file."""
+    """Tees every write to both the original stream and the log file (the log
+    copy without the terminal's colour codes)."""
     def __init__(self, orig, log_file):
         self._orig = orig
         self._log = log_file
@@ -25,7 +26,7 @@ class _Tee:
     def write(self, s):
         self._orig.write(s)
         try:
-            self._log.write(s)
+            self._log.write(_ANSI_RE.sub('', s))
             self._log.flush()
         except Exception:
             pass
@@ -67,7 +68,13 @@ def setup(prefix: str = "lazada_bot") -> Path:
     _log_file.write(f"  Session started: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
     _log_file.write(f"{'='*60}\n\n")
     _log_file.flush()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")   # emoji / Chinese text can't crash a print
+        except Exception:
+            pass
     sys.stdout = _Tee(sys.stdout, _log_file)
+    sys.stderr = _Tee(sys.stderr, _log_file)   # crash details land in the log too
     print(f"[log] Saving output to: {path}", flush=True)
     return path
 
