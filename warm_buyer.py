@@ -62,7 +62,7 @@ BUY_WINDOW_SECONDS = 30        # after a restock signal, keep trying this long..
 MAX_ATTEMPTS = 6               # ...but at most this many checkouts per signal
 RETRY_DELAY_SECONDS = 2.0      # after "sold out" / odd page / CAPTCHA
 RETRY_DELAY_FAST_SECONDS = 0.5 # after Lazada refused Place Order (e.g. high traffic)
-REFIRE_GAP_SECONDS = 10        # after a signal with no order, wait this long before the next
+REFIRE_GAP_SECONDS = 5         # after a signal with no order, wait this long before the next
 CHECKOUT_TIMEOUT_SECONDS = 15  # Buy Now -> checkout page with data
 PLACE_ORDER_TIMEOUT_SECONDS = 35
 CAPTCHA_AUTO_SECONDS = 20      # automatic solvers' share; then you're asked
@@ -735,6 +735,11 @@ class WarmPool:
                     return
                 if outcome == "stuck":    # CAPTCHA not solved in time
                     break
+                if outcome == "sold_out" and not timed:
+                    # Retrying a sold-out item only invites anti-bot checks (seen
+                    # 2026-12-10). The radar fires again if stock really returns.
+                    fb.log_task(r.task_id, "Sold out. Not retrying: the radar will fire again if stock returns.", "warn")
+                    break
                 if timed and attempts < TIMED_FAST_ATTEMPTS:
                     delay = TIMED_FAST_DELAY_SECONDS   # the sale may open a moment late
                 elif outcome == "retry_fast":
@@ -781,6 +786,8 @@ class WarmPool:
                 left = deadline - time.monotonic()
                 if left <= 1 or not await self._get_past_captcha(r, left, "during a restock"):
                     return "stuck"
+            if kind == "unavailable":
+                return "sold_out"
             return "logged_out" if kind == "logged_out" else "retry"
 
         total = checkout_total(res["module"])
@@ -872,6 +879,8 @@ class WarmPool:
                     if left <= 1 or not await self._get_past_captcha(r, left, "at Place Order"):
                         return "stuck"
                     return "retry"
+                if result.get("sold_out"):
+                    return "sold_out"
                 return "retry_fast"   # refused (e.g. high traffic): try again quickly
             await rb._record_unconfirmed(r.task_id, r.profile, r.url, r.qty,
                                          f"{result['reason']} (reply saved: {saved})", source="warm_buyer")

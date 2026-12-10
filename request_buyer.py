@@ -278,7 +278,11 @@ def classify_place_order(status: int, text: str) -> dict:
                or (err.get("displayMessage") if isinstance(err, dict) else err)
                or body.get("key"))
         if body.get("success") is False or msg:
-            return {"kind": "rejected", "reason": str(msg or "success:false")[:200]}
+            # Lazada's sold-out refusal (seen 2026-12-10):
+            # {"key": "P-TRADE-BASIC-INVENTORY-OUT-OF-STOCK", "displayMessage": "Sorry, the product is out of stock."}
+            sold_out = ("OUT-OF-STOCK" in str(body.get("key") or "").upper()
+                        or "out of stock" in str(msg or "").lower())
+            return {"kind": "rejected", "reason": str(msg or "success:false")[:200], "sold_out": sold_out}
         return {"kind": "unclear", "reason": f"reply without an order id: {text[:160]!r}"}
 
     if _is_challenge(text or ""):

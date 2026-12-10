@@ -659,6 +659,24 @@ async def check_buyer_logins():
     if all(ok is True for ok, _ in results.values()):
         print(f"✅ All {len(results)} buyer profiles are logged in.", flush=True)
 
+_background_tasks = set()
+
+def background(coro):
+    """Runs `coro` without waiting for it (and keeps it alive until done)."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+async def post_restock(title, url):
+    if not DISCORD_WEBHOOK_URL or "YOUR_WEBHOOK" in DISCORD_WEBHOOK_URL:
+        return
+    try:
+        async with httpx.AsyncClient() as client:
+            await client.post(DISCORD_WEBHOOK_URL, json={"content": f"🚨 **RESTOCK DETECTED** 🚨\n**Product:** {title}\n**Link:** {url}"}, timeout=10)
+    except Exception as e:
+        print(f"[Discord] Restock alert not sent: {e}")
+
 class StreakAlert:
     """One alert after `after` failures in a row, and one when it works again."""
     def __init__(self, after):
@@ -929,6 +947,15 @@ async def monitor_stock():
                 results = await asyncio.gather(*(check_product(radar.page, url, radar.ua) for url in urls))
                 beat["checks"] += len(urls)
 
+                # Fire the warm buyers BEFORE anything else this round: on
+                # 2026-12-10 two units were gone ~1.4 s after the radar saw them.
+                fired_now = {}
+                for url, res in zip(urls, results):
+                    if res["state"] == "in_stock":
+                        fired_now[url] = pool.trigger(url)
+                if any(fired_now.values()):
+                    await asyncio.sleep(0)      # let the buyers send Buy Now right away
+
                 for url, res in zip(urls, results):
                     streak = check_streaks.setdefault(url, StreakAlert(FAIL_ALERT_AFTER))
                     if res["state"] in ("error", "blocked"):
@@ -962,7 +989,7 @@ async def monitor_stock():
                     first = url not in stock_seen
                     stock_seen.add(url)
 
-                    fired = pool.trigger(url)       # warm buyers: Buy Now within ~1.5 s
+                    fired = fired_now.get(url, 0)   # warm buyers were fired at the top of the round
                     url_rows = [r for r in restock_rows if r.url == url]
                     warm = pool.warm_profiles() & {r.profile for r in url_rows}
                     # launcher.py can't enforce a max price, so those rows are warm-only.
@@ -984,12 +1011,9 @@ async def monitor_stock():
                             how.append("launcher started for " + ", ".join(sorted({r.profile for r in cold_rows})))
                         print(f"\n🚨 {ts()} RESTOCK DETECTED by {radar.name}: {res.get('title')} -> "
                               f"{'; '.join(how) or 'no buyer free (all busy, paused or done)'}", flush=True)
-                        if DISCORD_WEBHOOK_URL and "YOUR_WEBHOOK" not in DISCORD_WEBHOOK_URL:
-                            try:
-                                async with httpx.AsyncClient() as client:
-                                    await client.post(DISCORD_WEBHOOK_URL, json={"content": f"🚨 **RESTOCK DETECTED** 🚨\n**Product:** {res.get('title')}\n**Link:** {res.get('url')}"}, timeout=10)
-                            except Exception as e:
-                                print(f"[Discord] Restock alert not sent: {e}")
+                        # In the background: setting up the web request took ~0.3 s
+                        # and held up the buyers (2026-12-10).
+                        background(post_restock(res.get("title"), res.get("url")))
                     elif fired or launched:
                         print(f"\n🔁 {ts()} Still in stock: fired {fired} warm buyer(s) again"
                               + ("; launcher restarted" if launched else ""), flush=True)
