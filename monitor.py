@@ -61,11 +61,14 @@ WINDOW_POLL_SECONDS = 10.0
 # cold path: warm buyers only run inside windows). 0 = don't check outside them.
 OFF_WINDOW_POLL_SECONDS = 60
 
-# Radar browsers. With two they take turns (each asks Lazada half as often, so
-# each meets fewer CAPTCHAs), and while one clears a CAPTCHA the other keeps
-# watching. radar_profile_2 is created on first run and needs no login.
-# Use ["radar_profile"] for a single radar.
-RADAR_PROFILES = ["radar_profile", "radar_profile_2"]
+# Radar browsers. They take turns, so each asks Lazada less often, and while
+# one clears a CAPTCHA the others keep watching. Lazada gives each browser
+# session a budget of roughly 100 checks before challenging it (2026-12-11: each
+# of two radars was challenged every 2.1 min like clockwork, the third product
+# of a round always the one held), so more radars = each challenged less often
+# and far fewer moments when all are blind. New profiles are created on first
+# run and need no login or proxy. Use ["radar_profile"] for a single radar.
+RADAR_PROFILES = ["radar_profile", "radar_profile_2", "radar_profile_3"]
 # A stock check with no answer within this counts as blocked: Lazada's anti-bot
 # check can hold the request open forever (seen 2026-12-10).
 CHECK_TIMEOUT_SECONDS = 12
