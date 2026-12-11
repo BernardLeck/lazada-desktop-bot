@@ -100,6 +100,13 @@ PLACE_ORDER_OUT_OF_STOCK = {
     "displayMessage": "Sorry, the product is out of stock.", "bizParams": {},
 }
 
+# Lazada's anti-bot GATEWAY blocking Place Order mid-restock (shape of the real
+# reply, 2026-12-11; message text and token made up). No order exists.
+PLACE_ORDER_GATEWAY_BLOCK = {
+    "ret": ["FAIL_SYS_USER_VALIDATE", "RGV587_ERROR::SM::too busy, please retry later (synthetic)"],
+    "data": {"url": "https://checkout.lazada.sg:443//placeOrder/_____tmd_____/punish?x5secdata=TESTDATA&x5step=1"},
+}
+
 # Shape of the Place Order body the real button sent (recorded order, values removed).
 CAPTURED_PLACE_ORDER_SHAPE = {
     "hierarchy": {"structure": {k: [] for k in _STRUCTURE}},

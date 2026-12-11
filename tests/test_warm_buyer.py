@@ -34,6 +34,7 @@ MODE = {"ship": "ok", "po": "success"}
 PO = {"success": {"success": True, "checkoutIds": ["C-1"], "orderIds": ["O-1"]},
       "rejected": {"success": False, "displayMessage": "High traffic (fake)"},
       "unclear": {"success": True},
+      "gateway": fx.PLACE_ORDER_GATEWAY_BLOCK,
       # Lazada's real sold-out refusal, 2026-12-10
       "oos": {"key": "P-TRADE-BASIC-INVENTORY-OUT-OF-STOCK", "errorCodeParams": [],
               "logMessage": "ErrorCode: <P-TRADE-BASIC-INVENTORY-OUT-OF-STOCK> , ErrorCode message: <null>",
@@ -46,7 +47,7 @@ async def fake_lazada(route, request):
         COUNT["shipping"].append(round(time.monotonic(), 2))
         body = {"ok": SHIP_OK, "soldout": SHIP_SOLDOUT, "punish": SHIP_PUNISH}[MODE["ship"]]
         return await route.fulfill(status=200, content_type="text/html", body=body)
-    if "/placeOrder" in u:
+    if "/placeOrder" in u and "_____tmd_____" not in u:   # the challenge link also contains /placeOrder
         COUNT["placeorder"] += 1
         return await route.fulfill(status=200, content_type="application/json", body=json.dumps(PO[MODE["po"]]))
     if "_____tmd_____/punish" in u:
@@ -150,6 +151,27 @@ async def main():
         check("real out-of-stock refusal: ONE Place Order, no retry, nothing in ledger",
               row.state == "ready" and COUNT["placeorder"] == 1 and len(COUNT["shipping"]) == 1
               and not ledger.read_ledger()["orders"], (row.state, COUNT))
+
+        # 6c. Lazada's anti-bot GATEWAY blocks Place Order (real reply shape, 2026-12-11):
+        #     no order exists -> nothing in the ledger, challenge opened, retried once solved
+        reset(row, po="gateway"); wb.MAX_ATTEMPTS = 3; wb.BUY_WINDOW_SECONDS = 20
+        seen = {}
+        async def solver():
+            while COUNT["placeorder"] < 1:
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(1.0)
+            seen["url"] = row.page.url
+            seen["ledger"] = ledger.read_ledger()["orders"]
+            MODE["po"] = "success"
+            await asyncio.sleep(2)
+            await row.page.goto(USB)          # "solved": the challenge page goes away
+        h = asyncio.create_task(solver())
+        pool.trigger(USB); await idle(pool); await h
+        check("gateway block: challenge opened in the buyer's tab", "_____tmd_____" in seen.get("url", ""), seen)
+        check("gateway block: NOTHING written to purchases.json", seen.get("ledger") == [], seen)
+        o = ledger.read_ledger()["orders"]
+        check("gateway block, then solved: tried again and ordered",
+              row.state == "done" and COUNT["placeorder"] == 2 and o and o[0]["status"] == "confirmed", (row.state, COUNT, o))
 
         # 7. CAPTCHA nobody solves -> bounded, one alert
         reset(row, ship="punish"); wb.BUY_WINDOW_SECONDS = 8

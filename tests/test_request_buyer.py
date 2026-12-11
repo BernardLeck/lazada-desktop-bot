@@ -71,6 +71,12 @@ check("punish html -> challenge", cpo(200, punish)["kind"] == "challenge")
 check("HTTP 403 -> rejected", cpo(403, "Forbidden")["kind"] == "rejected")
 check("HTTP 502 html -> unclear", cpo(502, "<html>bad gateway</html>")["kind"] == "unclear")
 check("empty 200 -> unclear", cpo(200, "")["kind"] == "unclear")
+gw = cpo(200, json.dumps(fx.PLACE_ORDER_GATEWAY_BLOCK))
+check("anti-bot gateway block (real shape, 2026-12-11) -> challenge, not unclear", gw["kind"] == "challenge", gw)
+check("gateway block keeps the challenge link", "_____tmd_____" in gw.get("punish_url", ""), gw)
+check("gateway throttling -> rejected (nothing processed)",
+      cpo(200, '{"ret":["FAIL_SYS_TRAFFIC_LIMIT::busy"],"data":{}}')["kind"] == "rejected")
+check("plain SUCCESS ret without ids -> still unclear", cpo(200, '{"ret":["SUCCESS::ok"],"data":{}}')["kind"] == "unclear")
 
 # ---- login_check reply parsing (replies saved from the live check)
 check("getUser logged-in reply -> True", lc.logged_in_from_reply(fx.GETUSER_LOGGED_IN) is True)
@@ -124,6 +130,9 @@ check("rejected -> False (browser fallback), no ledger row", res is False and ro
 
 res, rows, _ = run_case(lambda r: httpx.Response(200, text=punish))
 check("challenge on placeOrder -> False, no ledger row", res is False and rows == [], (res, rows))
+
+res, rows, _ = run_case(lambda r: httpx.Response(200, json=fx.PLACE_ORDER_GATEWAY_BLOCK))
+check("gateway block on Place Order -> False (browser takes over), NOTHING in the ledger", res is False and rows == [], (res, rows))
 
 res, rows, _ = run_case(lambda r: httpx.Response(200, json={"success": True}))
 check("unclear -> True (no fallback), ledger unconfirmed, alert", res is True and rows and rows[0]["status"] == "unconfirmed" and sent["alerts"], (res, rows))

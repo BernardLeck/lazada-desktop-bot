@@ -875,6 +875,13 @@ class WarmPool:
                                        f"Reply saved: {saved}. Retrying.", "warn")
                 r.last_reason = f"Place Order refused: {result['reason'][:100]}"
                 if result["kind"] == "challenge":
+                    # No order exists. Open Lazada's challenge (it came as a link in
+                    # the reply) so it can be solved in this window, then try again.
+                    if result.get("punish_url"):
+                        try:
+                            await r.page.goto(result["punish_url"], wait_until="domcontentloaded", timeout=15000)
+                        except Exception:
+                            pass
                     left = deadline - time.monotonic()
                     if left <= 1 or not await self._get_past_captcha(r, left, "at Place Order"):
                         return "stuck"

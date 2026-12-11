@@ -273,6 +273,20 @@ def classify_place_order(status: int, text: str) -> dict:
                 return {"kind": "placed", "reason": "",
                         "order_id": order_ids[0] if order_ids else "",
                         "checkout_id": checkout_ids[0] if checkout_ids else ""}
+        # Lazada's anti-bot GATEWAY stopped the request before the order service
+        # saw it, so no order exists (seen 2026-12-11, mid-restock):
+        #   {"ret": ["FAIL_SYS_USER_VALIDATE", "RGV587_ERROR::SM::<'too busy, retry'>"],
+        #    "data": {"url": "https://checkout.lazada.sg:443//placeOrder/_____tmd_____/punish?x5secdata=..."}}
+        ret = body.get("ret")
+        ret_text = "|".join(str(x) for x in ret) if isinstance(ret, list) else str(ret or "")
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        punish_url = str(data.get("url") or "")
+        if ("RGV587" in ret_text or "FAIL_SYS_USER_VALIDATE" in ret_text
+                or "_____tmd_____" in punish_url or "/punish" in punish_url):
+            return {"kind": "challenge", "reason": f"anti-bot check at Place Order ({ret_text[:90]})",
+                    "punish_url": punish_url if punish_url.startswith("http") else ""}
+        if "FAIL_SYS_TRAFFIC_LIMIT" in ret_text:      # gateway throttling: not processed
+            return {"kind": "rejected", "reason": f"Lazada is throttling ({ret_text[:90]})", "sold_out": False}
         err = body.get("errorCode")
         msg = (body.get("displayMessage")
                or (err.get("displayMessage") if isinstance(err, dict) else err)
