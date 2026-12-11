@@ -523,20 +523,29 @@ async def launch_profile(p, profile_name: str, log_as: str = "System"):
     proxy_config = parse_proxy(PROXIES.get(profile_name))
     if proxy_config:
         log_task(log_as, f"Proxy: {proxy_config['server'].split('//')[1].split(':')[0]}", "info")
+    return await p.chromium.launch_persistent_context(**browser_launch_settings(profile_name, proxy_config))
 
-    # Real Chrome (channel="chrome") silently drops Playwright's proxy credentials,
-    # causing ERR_INVALID_AUTH_CREDENTIALS. Use bundled Chromium when a proxy is set;
-    # it handles proxy auth correctly. Chrome is preferred otherwise (better fingerprint).
-    launch_kwargs = dict(
-        user_data_dir=str(BASE / profile_name),
+# Real Chrome, with or without a proxy. Older Playwright versions dropped the
+# proxy login in Chrome, so proxied profiles ran in bundled Chromium instead,
+# and Lazada's slider then failed there even when solved by hand (2026-12-10
+# and 12-11, profile 3). Rechecked 2026-12-11 with Playwright 1.59: Chrome uses
+# the proxy login fine. Set to False to go back to Chromium for proxied profiles.
+PROXIED_PROFILES_USE_CHROME = True
+
+def browser_launch_settings(user_data_dir_name: str, proxy_config=None, **extra) -> dict:
+    """launch_persistent_context() settings shared by buyers and radars."""
+    settings = dict(
+        user_data_dir=str(BASE / user_data_dir_name),
         headless=False,
-        chromium_sandbox=True,
+        chromium_sandbox=True,   # Playwright turns Chrome's security sandbox off unless asked
         args=["--disable-blink-features=AutomationControlled"],
-        proxy=proxy_config,
+        **extra,
     )
-    if proxy_config is None:
-        launch_kwargs["channel"] = "chrome"
-    return await p.chromium.launch_persistent_context(**launch_kwargs)
+    if proxy_config:
+        settings["proxy"] = proxy_config
+    if proxy_config is None or PROXIED_PROFILES_USE_CHROME:
+        settings["channel"] = "chrome"
+    return settings
 
 # ==========================================
 # CORE EXECUTION ENGINE

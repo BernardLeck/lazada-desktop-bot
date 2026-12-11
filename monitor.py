@@ -534,21 +534,13 @@ class Radar:
 
 
 async def open_radar(p, name, first_url):
-    kwargs = dict(
-        user_data_dir=str(BASE / name), headless=False,
-        chromium_sandbox=True,  # Playwright turns Chrome's security sandbox off unless asked
-        ignore_default_args=["--enable-automation"], args=["--disable-blink-features=AutomationControlled"]
-    )
     # Optional: secrets.json "radar_proxies": {"radar_profile_2": "host:port:user:pass"}.
-    # With the two radars on different addresses, Lazada can't challenge both
-    # at once (on the home connection they were blind together 3 times on 2026-12-10).
+    # (Lazada budgets checks per browser session, so a proxy isn't needed for that.)
     proxy = warm_buyer.fb.parse_proxy(RADAR_PROXIES.get(name))
     if proxy:
-        kwargs["proxy"] = proxy      # bundled Chromium: real Chrome drops proxy logins
         print(f"📡 {name} uses its own proxy.", flush=True)
-    else:
-        kwargs["channel"] = "chrome"
-    ctx = await p.chromium.launch_persistent_context(**kwargs)
+    ctx = await p.chromium.launch_persistent_context(**warm_buyer.fb.browser_launch_settings(
+        name, proxy, ignore_default_args=["--enable-automation"]))
     page = ctx.pages[0] if ctx.pages else await ctx.new_page()
     await page.add_init_script(STEALTH_FALLBACK_JS)
     radar = Radar(name, ctx, page)
