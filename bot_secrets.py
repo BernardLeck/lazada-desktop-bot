@@ -6,9 +6,15 @@ Keys used by launcher.py / monitor.py / fast_buyer.py / captcha.py:
     capsolver_api_key, 2captcha_api_key, capmonster_api_key
     monitor_discord_webhook_url  Discord webhook for alerts and orders
                                  (falls back to discord_webhook_url)
-    fast_buyer_proxies           buyer profiles: {"chrome_profile_1": "host:port:user:pass", ...}
-    radar_proxies                optional, radars: {"radar_profile_2": "host:port:user:pass"}
+    fast_buyer_proxies           buyer profiles: {"chrome_profile_1": "<proxy>", ...}
+    radar_proxies                optional, radars: {"radar_profile_2": "<proxy>"}
     disabled_proxies             parked entries the bot ignores
+
+    <proxy> is either
+        "host:port:user:pass"   proxy with a password -> profile runs in bundled
+                                Chromium (real Chrome drops proxy passwords)
+        "host:port"             IP-whitelisted proxy (your home address allowed in
+                                the provider's dashboard) -> profile runs in real Chrome
 """
 import json
 from pathlib import Path

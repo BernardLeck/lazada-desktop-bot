@@ -538,7 +538,7 @@ async def open_radar(p, name, first_url):
     # (Lazada budgets checks per browser session, so a proxy isn't needed for that.)
     proxy = warm_buyer.fb.parse_proxy(RADAR_PROXIES.get(name))
     if proxy:
-        print(f"📡 {name} uses its own proxy.", flush=True)
+        print(f"📡 {name} uses its own proxy: {warm_buyer.fb._proxy_label(proxy)}.", flush=True)
     ctx = await p.chromium.launch_persistent_context(**warm_buyer.fb.browser_launch_settings(
         name, proxy, ignore_default_args=["--enable-automation"]))
     page = ctx.pages[0] if ctx.pages else await ctx.new_page()

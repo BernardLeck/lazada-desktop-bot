@@ -507,31 +507,41 @@ async def click_and_wait_for_update(page: Page, locator, task_id: str) -> None:
 # OPENING A PROFILE (shared with warm_buyer.py)
 # ==========================================
 def parse_proxy(text):
-    """'host:port:user:pass' (secrets.json format) -> Playwright proxy settings,
-    or None if empty / not in that format."""
+    """secrets.json proxy -> Playwright proxy settings, or None if empty / unreadable.
+         'host:port:user:pass'  proxy with a password
+         'host:port'            IP-whitelisted proxy (no password; your home
+                                address is allowed in the proxy provider's dashboard)"""
     parts = str(text or "").strip().split(":")
-    if len(parts) != 4 or not all(parts):
+    if not all(parts) or len(parts) not in (2, 4) or not parts[1].isdigit():
         return None
-    proxy = {"server": f"http://{parts[0]}:{parts[1]}", "username": parts[2], "password": parts[3]}
+    proxy = {"server": f"http://{parts[0]}:{parts[1]}"}
+    if len(parts) == 4:
+        proxy.update(username=parts[2], password=parts[3])
     if PROXY_DIRECT_HOSTS:
         proxy["bypass"] = PROXY_DIRECT_HOSTS
     return proxy
 
+def _proxy_label(proxy_config) -> str:
+    host = proxy_config["server"].split("//")[1].split(":")[0]
+    if "username" not in proxy_config:
+        return f"{host} (IP-whitelisted, real Chrome)"
+    return f"{host} (password, {'real Chrome' if PROXIED_PROFILES_USE_CHROME else 'Chromium'})"
+
 async def launch_profile(p, profile_name: str, log_as: str = "System"):
     """Opens a profile's own browser window: with its proxy from secrets.json
-    when it has one, otherwise real Chrome. Returns the persistent context."""
+    when it has one. Returns the persistent context."""
     proxy_config = parse_proxy(PROXIES.get(profile_name))
     if proxy_config:
-        log_task(log_as, f"Proxy: {proxy_config['server'].split('//')[1].split(':')[0]}", "info")
+        log_task(log_as, f"Proxy: {_proxy_label(proxy_config)}", "info")
     return await p.chromium.launch_persistent_context(**browser_launch_settings(profile_name, proxy_config))
 
-# Proxied profiles run in bundled Chromium: real Chrome does NOT reliably send
-# the proxy's username/password. A one-at-a-time test worked (2026-12-11), but
-# on 2026-12-15 14:11 all three warm buyers failed in Chrome with
-# ERR_INVALID_AUTH_CREDENTIALS while the same proxies accepted the login
-# outside the browser. (Downside of Chromium: Lazada's slider failed there even
-# when solved by hand.) Real Chrome + proxy needs a proxy WITHOUT a password,
-# i.e. IP-whitelisted. Profiles without a proxy always use real Chrome.
+# Profiles whose proxy needs a PASSWORD run in bundled Chromium: real Chrome
+# does NOT reliably send the proxy's username/password. A one-at-a-time test
+# worked (2026-12-11), but on 2026-12-15 14:11 all three warm buyers failed in
+# Chrome with ERR_INVALID_AUTH_CREDENTIALS while the same proxies accepted the
+# login outside the browser. (Downside of Chromium: Lazada's slider failed
+# there even when solved by hand.) IP-whitelisted proxies ("host:port", no
+# password) and profiles without a proxy always use real Chrome.
 PROXIED_PROFILES_USE_CHROME = False
 
 def browser_launch_settings(user_data_dir_name: str, proxy_config=None, **extra) -> dict:
@@ -545,7 +555,9 @@ def browser_launch_settings(user_data_dir_name: str, proxy_config=None, **extra)
     )
     if proxy_config:
         settings["proxy"] = proxy_config
-    if proxy_config is None or PROXIED_PROFILES_USE_CHROME:
+    # Real Chrome unless the proxy needs a password (Chrome doesn't reliably send it).
+    needs_password = bool(proxy_config) and "username" in proxy_config
+    if not needs_password or PROXIED_PROFILES_USE_CHROME:
         settings["channel"] = "chrome"
     return settings
 

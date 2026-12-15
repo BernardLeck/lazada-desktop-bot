@@ -38,11 +38,23 @@ async def main():
     monitor.RADAR_PROXIES = {"radarP": "5.6.7.8:12323:u:p"}
     await monitor.open_radar(p, "radarP", "https://x")
     await monitor.open_radar(p, "radarH", "https://x")
+    fb.PROXIES = {"profW": "9.9.9.9:12323"}               # IP-whitelisted: no password
+    await fb.launch_profile(p, "profW")
+    monitor.RADAR_PROXIES = {"radarW": "8.8.8.8:12323"}
+    await monitor.open_radar(p, "radarW", "https://x")
     fb.PROXIED_PROFILES_USE_CHROME = True
+    fb.PROXIES = {"profP": "1.2.3.4:12323:u:p"}
     await fb.launch_profile(p, "profP")
 
 asyncio.run(main())
-buyer_proxy, buyer_home, radar_proxy, radar_home, buyer_chrome = seen
+buyer_proxy, buyer_home, radar_proxy, radar_home, buyer_wl, radar_wl, buyer_chrome = seen
+check("parse: password proxy", fb.parse_proxy("1.2.3.4:80:u:p") == {"server": "http://1.2.3.4:80", "username": "u", "password": "p"})
+check("parse: IP-whitelisted proxy has no login", fb.parse_proxy("1.2.3.4:80") == {"server": "http://1.2.3.4:80"})
+check("parse: junk is ignored", all(fb.parse_proxy(x) is None for x in ("", None, "1.2.3.4", "1.2.3.4:http", "a:1:b", "1.2.3.4:80:u:")))
+check("buyer with an IP-whitelisted proxy: REAL Chrome, through the proxy, no login",
+      buyer_wl.get("channel") == "chrome" and buyer_wl["proxy"] == {"server": "http://9.9.9.9:12323"}, buyer_wl)
+check("radar with an IP-whitelisted proxy: REAL Chrome, through the proxy",
+      radar_wl.get("channel") == "chrome" and radar_wl["proxy"] == {"server": "http://8.8.8.8:12323"}, radar_wl)
 check("buyer with a password proxy: bundled Chromium, through the proxy (default)",
       "channel" not in buyer_proxy and buyer_proxy["proxy"]["server"] == "http://1.2.3.4:12323", buyer_proxy)
 check("buyer without a proxy: real Chrome, no proxy", buyer_home.get("channel") == "chrome" and "proxy" not in buyer_home)
