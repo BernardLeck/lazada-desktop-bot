@@ -525,12 +525,14 @@ async def launch_profile(p, profile_name: str, log_as: str = "System"):
         log_task(log_as, f"Proxy: {proxy_config['server'].split('//')[1].split(':')[0]}", "info")
     return await p.chromium.launch_persistent_context(**browser_launch_settings(profile_name, proxy_config))
 
-# Real Chrome, with or without a proxy. Older Playwright versions dropped the
-# proxy login in Chrome, so proxied profiles ran in bundled Chromium instead,
-# and Lazada's slider then failed there even when solved by hand (2026-12-10
-# and 12-11, profile 3). Rechecked 2026-12-11 with Playwright 1.59: Chrome uses
-# the proxy login fine. Set to False to go back to Chromium for proxied profiles.
-PROXIED_PROFILES_USE_CHROME = True
+# Proxied profiles run in bundled Chromium: real Chrome does NOT reliably send
+# the proxy's username/password. A one-at-a-time test worked (2026-12-11), but
+# on 2026-12-15 14:11 all three warm buyers failed in Chrome with
+# ERR_INVALID_AUTH_CREDENTIALS while the same proxies accepted the login
+# outside the browser. (Downside of Chromium: Lazada's slider failed there even
+# when solved by hand.) Real Chrome + proxy needs a proxy WITHOUT a password,
+# i.e. IP-whitelisted. Profiles without a proxy always use real Chrome.
+PROXIED_PROFILES_USE_CHROME = False
 
 def browser_launch_settings(user_data_dir_name: str, proxy_config=None, **extra) -> dict:
     """launch_persistent_context() settings shared by buyers and radars."""

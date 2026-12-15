@@ -1,6 +1,7 @@
-"""Buyers and radars open in REAL Chrome, with or without a proxy (Lazada's
-slider failed in bundled Chromium even when solved by hand). No browser is
-started: the launcher is a recorder."""
+"""Launch settings for buyers and radars: real Chrome without a proxy; with a
+password proxy, bundled Chromium by default (Chrome drops proxy logins,
+2026-12-15), real Chrome only if PROXIED_PROFILES_USE_CHROME is switched on.
+No browser is started: the launcher is a recorder."""
 import asyncio, sys, types
 from pathlib import Path
 
@@ -37,18 +38,18 @@ async def main():
     monitor.RADAR_PROXIES = {"radarP": "5.6.7.8:12323:u:p"}
     await monitor.open_radar(p, "radarP", "https://x")
     await monitor.open_radar(p, "radarH", "https://x")
-    fb.PROXIED_PROFILES_USE_CHROME = False
+    fb.PROXIED_PROFILES_USE_CHROME = True
     await fb.launch_profile(p, "profP")
 
 asyncio.run(main())
-buyer_proxy, buyer_home, radar_proxy, radar_home, buyer_chromium = seen
-check("buyer with a proxy: real Chrome, through the proxy",
-      buyer_proxy.get("channel") == "chrome" and buyer_proxy["proxy"]["server"] == "http://1.2.3.4:12323", buyer_proxy)
+buyer_proxy, buyer_home, radar_proxy, radar_home, buyer_chrome = seen
+check("buyer with a password proxy: bundled Chromium, through the proxy (default)",
+      "channel" not in buyer_proxy and buyer_proxy["proxy"]["server"] == "http://1.2.3.4:12323", buyer_proxy)
 check("buyer without a proxy: real Chrome, no proxy", buyer_home.get("channel") == "chrome" and "proxy" not in buyer_home)
-check("radar with a proxy: real Chrome, through the proxy",
-      radar_proxy.get("channel") == "chrome" and radar_proxy["proxy"]["server"] == "http://5.6.7.8:12323", radar_proxy)
+check("radar with a password proxy: bundled Chromium, through the proxy",
+      "channel" not in radar_proxy and radar_proxy["proxy"]["server"] == "http://5.6.7.8:12323", radar_proxy)
 check("radar without a proxy: real Chrome", radar_home.get("channel") == "chrome" and "proxy" not in radar_home)
 check("radars still hide Chrome's automation banner", radar_home.get("ignore_default_args") == ["--enable-automation"])
-check("switch back: proxied buyer in bundled Chromium", "channel" not in buyer_chromium and "proxy" in buyer_chromium)
+check("switch on: proxied buyer in real Chrome", buyer_chrome.get("channel") == "chrome" and "proxy" in buyer_chrome)
 check("profiles open from the bot folder", buyer_home["user_data_dir"] == str(fb.BASE / "profH"))
 print("\nFAILURES:", fails)
