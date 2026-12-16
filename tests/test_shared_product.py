@@ -1,7 +1,9 @@
 """Several buyers on ONE product (tasks.csv rows with the same URL on different
-profiles), as set up on 2026-12-16 for Delta ETB: one restock signal fires all
-of them, each buys once on its own account, the profiles' other products are
-left alone, and when only one unit is left the others stop without retrying.
+profiles), as set up on 2026-12-16: every product on all three profiles, 9 rows.
+One restock signal fires that product's 3 buyers, each buys once on its own
+account, the other products are left alone, all three products restocking at
+once means 3 buys at once in each browser, and when only one unit is left the
+others stop without retrying.
 Same hermetic fake Lazada as test_warm_buyer.py: throw-away profiles, nothing
 reaches Lazada, Discord and the ledger are local."""
 import asyncio, json, sys, tempfile, time, types
@@ -95,18 +97,21 @@ async def main():
         p.chromium.launch_persistent_context = lpc
         fb.KEEP_OPEN_AFTER_ORDER_SECONDS = 2
         pool = wb.WarmPool(p, fake_alert)
-        # Like tasks.csv now: ETB on all three profiles, each UPC on its own profile.
-        rows = [wb.Row("Delta ETB", p3, ETB), wb.Row("Delta ETB P1", p1, ETB), wb.Row("Delta ETB P2", p2, ETB),
-                wb.Row("Night UPC", p1, UPC_N), wb.Row("Day UPC", p2, UPC_D)]
+        # Like tasks.csv now: every product on all three profiles.
+        profs = {p1: "P1", p2: "P2", p3: "P3"}
+        rows = [wb.Row(f"{name} {profs[pr]}", pr, url)
+                for name, url in (("Delta ETB", ETB), ("Night UPC", UPC_N), ("Day UPC", UPC_D)) for pr in profs]
         etb = rows[:3]
+        upcs = rows[3:]
 
         # 1. warm-up: one browser per profile, a tab per row, a practice per row
         pool.start_warm_up(rows); await pool._warm_task
-        check("warm-up: all 5 rows ready", all(r.state == "ready" for r in rows), states(pool))
+        check("warm-up: all 9 rows ready", all(r.state == "ready" for r in rows), states(pool))
         check("warm-up: one browser per profile (3), not per row", len(pool.profiles) == 3, list(pool.profiles))
         check("warm-up: one practice Buy Now per row, never Place Order",
-              sum(COUNT["shipping"].values()) == 5 and not COUNT["placeorder"], COUNT)
-        check("profiles 1 and 2 each hold 2 tabs", len({id(r.page) for r in rows}) == 5)
+              sum(COUNT["shipping"].values()) == 9 and not COUNT["placeorder"], COUNT)
+        check("each profile holds 3 tabs, one per product", len({id(r.page) for r in rows}) == 9
+              and all(sum(r.profile == pr for r in rows) == 3 for pr in profs))
 
         # 2. plenty of stock: one signal -> all three buy ETB, once each
         reset(pool, units=99)
@@ -119,17 +124,19 @@ async def main():
               and all("pdp-i7001" in x["url"] and x["status"] == "confirmed" for x in o), o)
         check("exactly one Place Order per profile", COUNT["placeorder"] == {p1: 1, p2: 1, p3: 1}, COUNT["placeorder"])
         check("3 order messages to Discord", len(ORDERS) == 3, len(ORDERS))
-        check("UPC rows untouched", rows[3].state == "ready" and rows[4].state == "ready", states(pool))
+        check("UPC rows untouched", all(r.state == "ready" for r in upcs), states(pool))
         check("limit: another ETB signal starts nobody", pool.trigger(ETB) == 0)
 
-        # 3. ETB and a UPC restock together: profile 1 buys both, in its two tabs
+        # 3. all three products restock in the same round: 3 buys at once in each browser
         reset(pool, units=99)
-        started = pool.trigger(ETB) + pool.trigger(UPC_N); await idle(pool)
+        started = pool.trigger(ETB) + pool.trigger(UPC_N) + pool.trigger(UPC_D); await idle(pool)
         o = ledger.read_ledger()["orders"]
-        mine = sorted(("ETB" if "pdp-i7001" in x["url"] else "UPC") for x in o if x["profile"] == p1)
-        check("ETB + Night UPC at once: 4 buyers start", started == 4, started)
-        check("profile 1 orders both ETB and Night UPC", mine == ["ETB", "UPC"], mine)
-        check("4 orders in all, Day UPC untouched", len(o) == 4 and rows[4].state == "ready", (len(o), states(pool)))
+        check("all 3 products at once: 9 buyers start", started == 9, started)
+        check("9 confirmed orders: each profile got each product once",
+              len(o) == 9 and len({(x["profile"], x["url"]) for x in o}) == 9
+              and all(x["status"] == "confirmed" for x in o), [(x["profile"][-9:], x["url"][-20:]) for x in o])
+        check("each profile placed exactly 3 orders", COUNT["placeorder"] == {p1: 3, p2: 3, p3: 3}, COUNT["placeorder"])
+        check("all 9 rows done", all(r.state == "done" for r in rows), states(pool))
 
         # 4. only ONE unit: one buyer gets it, the other two stop on "out of stock"
         reset(pool, units=1)
