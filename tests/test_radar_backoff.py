@@ -16,6 +16,7 @@ OUT, PDP, CALLS = g["OUT"], g["PDP"], g["CALLS"]
 # still there after a reload). When STUCK goes off, the page removes the frame
 # by itself, as if someone solved it by hand.
 STUCK = {"on": False}
+HOLD_ALL = {"on": False}   # hold every stock call of radar A (a round asks for all 3 products)
 STUCK_PAGE = PDP.replace("</body>", """
 <iframe src="https://acs-m.lazada.sg/h5/fake/1.0/_____tmd_____/punish?x=1"></iframe>
 <script>setInterval(() => fetch('https://www.lazada.sg/__stuck').then(r => r.json()).then(j => {
@@ -25,6 +26,9 @@ orig_make_route = g["make_route"]
 def make_route(name):
     inner = orig_make_route(name)
     async def route(r, req):
+        if name == "radarA" and HOLD_ALL["on"] and "__fake_stock" in req.url:
+            CALLS[name] = CALLS.get(name, 0) + 1
+            return await r.fulfill(status=200, content_type="application/json", body='{"hold": true}')
         if name == "radarA" and "__stuck" in req.url:
             return await r.fulfill(status=200, content_type="application/json",
                                    body='{"stuck": %s}' % ("true" if STUCK["on"] else "false"))
@@ -61,6 +65,24 @@ async def main():
             gaps.append(round(nxt[0] - p, 1))
     check(f"pauses between rounds grow: {gaps} (expected >= 4 s, then >= 8 s)",
           len(gaps) == 2 and gaps[0] >= 3.5 and gaps[1] >= 7.5, gaps)
+    # False recovery: the challenge leaves the page, but the first check is still
+    # held (as on 2026-12-16 14:48). The next rest must stay long, not restart.
+    held_at = CALLS.get("radarA", 0)
+    HOLD_ALL["on"] = True
+    STUCK["on"] = False
+    ok = await wait_for(lambda: CALLS.get("radarA", 0) > held_at, 60)
+    STUCK["on"] = True                                    # ... and the challenge is back
+    await asyncio.sleep(1)
+    HOLD_ALL["on"] = False
+    t3 = time.monotonic()
+    def paused_again():
+        p = times("radarA: still challenged. Trying again", t3)
+        return p and any(r > p[0] for r in times("radarA: CAPTCHA. Clearing", t3))
+    ok = await wait_for(paused_again, 90)
+    p = times("radarA: still challenged. Trying again", t3)
+    gap = round(min(r for r in times("radarA: CAPTCHA. Clearing", t3) if r > p[0]) - p[0], 1) if ok else None
+    check(f"after a false recovery the rest stays at the longest ({gap} s, expected >= 8 s)",
+          gap is not None and gap >= 7.5, gap)
     # Solved by hand: the frame disappears; radar A must check stock again.
     before = CALLS.get("radarA", 0)
     STUCK["on"] = False

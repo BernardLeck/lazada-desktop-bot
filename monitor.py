@@ -526,6 +526,7 @@ class Radar:
         self.ua = ""
         self.fixing = None    # asyncio.Task getting it ready / clearing a CAPTCHA
         self.captchas = 0     # CAPTCHAs met since start (heartbeat)
+        self.failed_rounds = 0  # CAPTCHA rounds failed since its last good check (sets the rest)
         self.streak = StreakAlert(CAPTCHA_ALERT_AFTER)
 
     @property
@@ -561,7 +562,6 @@ async def get_radar_ready(radar, url, fresh=False):
                 await radar.page.goto(url, wait_until="domcontentloaded")
                 await asyncio.sleep(5)
                 fresh = False
-            failed_rounds = 0
             while await check_for_captcha(radar.page):
                 radar.captchas += 1
                 print(f"\n🤖 {ts()} {radar.name}: CAPTCHA. Clearing it while the other radar keeps watching...", flush=True)
@@ -573,8 +573,8 @@ async def get_radar_ready(radar, url, fresh=False):
                     # Still challenged after a full round and a reload. Clicking
                     # again at once only adds failed challenges (2026-12-16: 371
                     # in 37 min, none passed): give Lazada a rest, longer each time.
-                    failed_rounds += 1
-                    pause = min(RADAR_BACKOFF_MAX_SECONDS, RADAR_BACKOFF_SECONDS * 2 ** (failed_rounds - 1))
+                    radar.failed_rounds += 1
+                    pause = min(RADAR_BACKOFF_MAX_SECONDS, RADAR_BACKOFF_SECONDS * 2 ** (radar.failed_rounds - 1))
                     print(f"\n💤 {ts()} {radar.name}: still challenged. Trying again in {pause // 60:.0f} min "
                           "(you can solve it in its window meanwhile).", flush=True)
                     waited = 0
@@ -783,6 +783,11 @@ async def monitor_stock():
                             print(f"\n📦 {ts()} {label(url)}: stock {last_stock[url]} -> {res.get('max')}", flush=True)
                         last_stock[url] = res.get("max")
 
+                if any(r["state"] in ("in_stock", "out") for r in results):
+                    # A real answer. (After a reload the challenge can be gone from
+                    # the page yet still block the first check, as on 2026-12-16:
+                    # that must not restart the rests at 1 min.)
+                    radar.failed_rounds = 0
                 if any(r["state"] == "blocked" for r in results) or await check_for_captcha(radar.page):
                     print(f"\n🚨 {ts()} {radar.name} is blocked. Clearing it in the background...", flush=True)
                     radar.start_fixing(urls[0])
