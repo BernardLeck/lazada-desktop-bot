@@ -76,6 +76,10 @@ RADAR_PROFILES = ["radar_profile", "radar_profile_2", "radar_profile_3"]
 # A stock check with no answer within this counts as blocked: Lazada's anti-bot
 # check can hold the request open forever (seen 2026-12-10).
 CHECK_TIMEOUT_SECONDS = 12
+# A radar still challenged after a full clearing round (5 tries + reload) waits
+# this long before trying again, doubling each time up to the maximum.
+RADAR_BACKOFF_SECONDS = 60
+RADAR_BACKOFF_MAX_SECONDS = 600
 # One status line this often inside a window (10x less often outside);
 # stock changes are printed as they happen.
 HEARTBEAT_SECONDS = 60
@@ -132,12 +136,8 @@ async def solve_recaptcha_image_challenge(page, task_id: str) -> bool:
                 print(f"  [{task_id}] bframe eval error: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(1)
     else:
-        if bframe:
-            try:
-                html = await bframe.content()
-                print(f"  [{task_id}] bframe structure: {html[:600]}", flush=True)
-            except:
-                pass
+        # (It used to print 600 characters of the challenge page here each time:
+        # 372 times on 2026-12-16, most of a 743 KB log.)
         urls = [(f.url or "")[:80] for f in page.frames if "recaptcha" in (f.url or "")]
         print(f"  [{task_id}] No grid content in bframe after 10s. Frames: {urls}", flush=True)
         return False
@@ -561,6 +561,7 @@ async def get_radar_ready(radar, url, fresh=False):
                 await radar.page.goto(url, wait_until="domcontentloaded")
                 await asyncio.sleep(5)
                 fresh = False
+            failed_rounds = 0
             while await check_for_captcha(radar.page):
                 radar.captchas += 1
                 print(f"\n🤖 {ts()} {radar.name}: CAPTCHA. Clearing it while the other radar keeps watching...", flush=True)
@@ -568,6 +569,18 @@ async def get_radar_ready(radar, url, fresh=False):
                     await radar.streak.worked(f"Radar {radar.name} is past the CAPTCHA and checking stock again.")
                     break
                 await radar.streak.failed(f"Radar {radar.name} is stuck on a CAPTCHA. Please solve it in its window.")
+                if await check_for_captcha(radar.page):
+                    # Still challenged after a full round and a reload. Clicking
+                    # again at once only adds failed challenges (2026-12-16: 371
+                    # in 37 min, none passed): give Lazada a rest, longer each time.
+                    failed_rounds += 1
+                    pause = min(RADAR_BACKOFF_MAX_SECONDS, RADAR_BACKOFF_SECONDS * 2 ** (failed_rounds - 1))
+                    print(f"\n💤 {ts()} {radar.name}: still challenged. Trying again in {pause // 60:.0f} min "
+                          "(you can solve it in its window meanwhile).", flush=True)
+                    waited = 0
+                    while waited < pause and await check_for_captcha(radar.page):   # solved by hand? go on
+                        await asyncio.sleep(5)
+                        waited += 5
             for _ in range(15):
                 if await radar.page.evaluate("() => !!(window.lib && window.lib.mtop)"):
                     radar.ua = await radar.page.evaluate("() => navigator.userAgent")
