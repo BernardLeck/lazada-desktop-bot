@@ -54,7 +54,11 @@ LAUNCHER_RESTART_GAP = 20
 WINDOWS = [
     (datetime.time(12, 30), datetime.time(15, 30), datetime.time(12, 50), datetime.time(14, 15)),
 ]
-FAST_POLL_SECONDS = 1.5
+# 3 s, not 1.5 s: Lazada challenges a radar after ~95 checks. At 1.5 s (93
+# checks/min) a radar lasted ~1 min after clearing on 2026-12-16, when clearing
+# took minutes, and all radars were blind for 19 min. Half the rate = half the
+# challenges, for ~0.75 s later detection on average.
+FAST_POLL_SECONDS = 3.0
 WINDOW_POLL_SECONDS = 10.0
 # Outside every window the radar still checks each product this often, so a
 # restock at an unusual hour is caught (it's bought through launcher.py, the
