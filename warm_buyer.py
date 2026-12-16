@@ -4,8 +4,11 @@ warm_buyer.py  —  buyers that are ready BEFORE the drop
 monitor.py starts a WarmPool when the restock window opens:
   * one browser per buyer profile (same profile, proxy and settings as
     fast_buyer.py), login checked through that browser's own session;
-  * one tab per tasks.csv row, parked on the product page after a practice
-    checkout (Buy Now only — it never places an order);
+  * one tab per tasks.csv row, parked on the product page; the profile's
+    first tab does a practice checkout first (Buy Now only — it never places
+    an order). One per profile is enough: after it the tab reloads the product
+    page, so what the practice warms up (login and anti-bot cookies, a cleared
+    CAPTCHA, open connections) is the browser's, shared by all its tabs;
   * a check every 10 minutes that the profile is still logged in.
 
 On a restock signal from the radar, each ready tab:
@@ -69,7 +72,7 @@ CAPTCHA_AUTO_SECONDS = 20      # automatic solvers' share; then you're asked
 CAPTCHA_PARK_WAIT_SECONDS = 120  # while warming: how long to wait for a CAPTCHA to be solved
 LOGIN_RECHECK_MINUTES = 10     # logged-in profiles
 LOGGED_OUT_RECHECK_SECONDS = 30
-PRACTICE_CHECKOUT = True       # Buy Now once while warming (never Place Order)
+PRACTICE_CHECKOUT = True       # Buy Now once per profile while warming (never Place Order)
 LOGIN_PAGE_URL = "https://member.lazada.sg/user/login"
 
 # Timed tasks
@@ -216,6 +219,7 @@ class Profile:
     last_check: float = 0.0
     alerted: bool = False     # "logged out" alert already sent
     opening: bool = False     # browser being launched right now
+    practiced: bool = False   # a practice Buy Now worked in this browser (and login)
 
 
 def read_task_rows() -> list:
@@ -525,6 +529,7 @@ class WarmPool:
         """Pauses the profile's idle tasks, alerts once, and opens Lazada's
         login page in its window. The keep-alive resumes them after login."""
         pr.logged_in = False
+        pr.practiced = False      # a new login is a new session: practise again
         rows = [r for r in self.rows.values() if r.profile == pr.name and r.state != "removed"]
         for r in rows:
             if r.state in ("new", "ready"):
@@ -557,7 +562,7 @@ class WarmPool:
         page = await self._page_for(pr, r)
         await page.goto(r.url, wait_until="domcontentloaded", timeout=30000)
         await self._get_past_captcha(r, CAPTCHA_PARK_WAIT_SECONDS, "while warming up")
-        if practice:
+        if practice and not pr.practiced:
             t0 = time.perf_counter()
             res = await self._open_checkout(r, from_product_page=True)
             kind = res["kind"]
@@ -575,6 +580,9 @@ class WarmPool:
                 note = f"unexpected reply: {res['reason'][:100]}"
             fb.log_task(r.task_id, f"Practice Buy Now in {_ms(t0)}: {note}",
                         "success" if kind in ("ok", "unavailable") else "warn")
+            # Worked: the profile's other tabs skip it. (After a CAPTCHA or an
+            # odd reply the next tab practises again, to check it's cleared.)
+            pr.practiced = kind in ("ok", "unavailable")
             if kind == "challenge":
                 await self._get_past_captcha(r, CAPTCHA_PARK_WAIT_SECONDS, "practice checkout")
             await page.goto(r.url, wait_until="domcontentloaded", timeout=30000)

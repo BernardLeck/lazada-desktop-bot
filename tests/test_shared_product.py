@@ -108,10 +108,19 @@ async def main():
         pool.start_warm_up(rows); await pool._warm_task
         check("warm-up: all 9 rows ready", all(r.state == "ready" for r in rows), states(pool))
         check("warm-up: one browser per profile (3), not per row", len(pool.profiles) == 3, list(pool.profiles))
-        check("warm-up: one practice Buy Now per row, never Place Order",
-              sum(COUNT["shipping"].values()) == 9 and not COUNT["placeorder"], COUNT)
+        check("warm-up: ONE practice Buy Now per profile (not per tab), never Place Order",
+              COUNT["shipping"] == {p1: 1, p2: 1, p3: 1} and not COUNT["placeorder"], COUNT)
         check("each profile holds 3 tabs, one per product", len({id(r.page) for r in rows}) == 9
               and all(sum(r.profile == pr for r in rows) == 3 for pr in profs))
+
+        # 1b. a task added later to a profile that already practised: parked, no practice
+        COUNT["shipping"].clear()
+        extra = wb.Row("Extra P1", p1, "https://www.lazada.sg/products/pdp-i6001-s6002.html")
+        await pool.warm_up(rows + [extra])
+        check("task added later: ready without another practice", extra.state == "ready"
+              and not COUNT["shipping"], (extra.state, COUNT["shipping"]))
+        await pool.warm_up(rows)                       # and removed again
+        check("task removed again", extra.state == "removed", extra.state)
 
         # 2. plenty of stock: one signal -> all three buy ETB, once each
         reset(pool, units=99)
