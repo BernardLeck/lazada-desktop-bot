@@ -24,13 +24,22 @@ async def main():
     print("=" * 50 + "\n")
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=False,
-            channel="chrome",
-            chromium_sandbox=True,  # Playwright turns Chrome's security sandbox off unless asked
-            args=["--disable-blink-features=AutomationControlled"]
-        )
+        try:
+            browser = await p.chromium.launch_persistent_context(
+                user_data_dir=str(PROFILE_DIR),
+                headless=False,
+                channel="chrome",
+                chromium_sandbox=True,  # Playwright turns Chrome's security sandbox off unless asked
+                args=["--disable-blink-features=AutomationControlled"]
+            )
+        except Exception as e:
+            if profile_in_use(str(e)):
+                print(f"❌ {PROFILE_NAME} is already open in another Chrome window, most likely the bot's.\n"
+                      "   Chrome lets only one window use a profile at a time.\n"
+                      "   While the bot is running: log in in that buyer window (it shows Lazada's login page).\n"
+                      "   Or stop the bot (Ctrl+C) and run this again.\n")
+                sys.exit(1)
+            raise
         page = browser.pages[0] if browser.pages else await browser.new_page()
         await page.goto("https://www.lazada.sg/")
         
@@ -65,6 +74,13 @@ async def main():
 
         await browser.close()
         print(f"\n✅ Session saved for {PROFILE_NAME}! You can now run the bot.\n")
+
+def profile_in_use(error_text: str) -> bool:
+    """Chrome exits at once with code 21 ("profile in use") when another
+    Chrome already has this profile open; Playwright then reports the browser
+    as closed (seen 2026-12-18, with the bot's buyer window open)."""
+    return "exitCode=21" in error_text or "has been closed" in error_text
+
 
 async def context_cookies(context):
     return await context.cookies()

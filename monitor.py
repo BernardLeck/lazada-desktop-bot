@@ -448,7 +448,9 @@ async def check_buyer_logins():
     for name, (ok, detail) in results.items():
         if ok is False:
             await alert(f"⚠️ Buyer profile {name} is LOGGED OUT of Lazada, so its tasks can't buy. "
-                        f"Run: python login.py {name}")
+                        f"Log in in its buyer window when the restock window opens (it will show "
+                        f"Lazada's login page), or stop the bot, run: python login.py {name}, and "
+                        f"start the bot again.")
         elif ok is None:
             await alert(f"⚠️ Couldn't check whether buyer profile {name} is logged in: {detail}")
     if all(ok is True for ok, _ in results.values()):

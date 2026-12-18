@@ -536,9 +536,12 @@ class WarmPool:
                 r.state = "paused"
         if not pr.alerted:
             pr.alerted = True
+            # Not "run login.py": the bot holds this profile open, so a second
+            # Chrome on it exits at once (code 21, "profile in use"; 2026-12-18).
             await self.alert(f"⚠️ Warm buyer {pr.name} is LOGGED OUT of Lazada, so its tasks can't buy. "
-                             f"Log in in the window that just opened (or run: python login.py {pr.name}); "
-                             f"its tasks resume within {LOGGED_OUT_RECHECK_SECONDS}s of logging in.")
+                             f"Log in in its window, which now shows Lazada's login page; its tasks "
+                             f"resume within {LOGGED_OUT_RECHECK_SECONDS}s of logging in. (Don't run "
+                             f"login.py while the bot is running: the bot has this profile open.)")
             await self._show_login_page(pr, rows)
 
     async def _show_login_page(self, pr: Profile, rows: list) -> None:

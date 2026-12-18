@@ -394,10 +394,11 @@ async def execute_buy_request(
         if kind != "ok":
             saved = _save_debug(task_id, f"checkout_{kind}", resp.text)
             if kind == "logged_out":
-                log_task(task_id, f"Profile '{profile_name}' is LOGGED OUT ({reason}). "
-                                  f"Run: python login.py {profile_name}", "error")
+                how = (f"With the bot stopped, run: python login.py {profile_name} "
+                       f"(or log in in its buyer window during the restock window)")
+                log_task(task_id, f"Profile '{profile_name}' is LOGGED OUT ({reason}). {how}", "error")
                 await notify.alert(f"⚠️ {task_id}: profile {profile_name} is LOGGED OUT of Lazada, "
-                                   f"so it can't buy. Run: python login.py {profile_name}")
+                                   f"so it can't buy. {how}")
             elif kind == "unavailable":
                 log_task(task_id, f"Lazada says not buyable right now: {reason}. "
                                   f"Browser will double-check. Page saved: {saved}", "warn")
